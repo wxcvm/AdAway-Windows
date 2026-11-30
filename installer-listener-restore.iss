@@ -29,7 +29,7 @@ Source: "listener_restore_setup_candidate.exe"; DestDir: "{app}"; DestName: "lis
 const
   ServiceKey = 'SYSTEM\CurrentControlSet\Services\ADBlockListenerRestore';
 var
-  PairPage: TInputQueryWizardPage;
+  ImportPage, PairPage: TInputQueryWizardPage;
 
 function FixedDir(): String;
 begin
@@ -51,9 +51,13 @@ end;
 
 procedure InitializeWizard();
 begin
-  PairPage := CreateInputQueryPage(wpWelcome, '授权监听地址',
+  ImportPage := CreateInputQueryPage(wpWelcome, '导入当前监听设置（可选）',
+    '可粘贴 ADBlock 设置页复制的四项配置。',
+    '留空可手动填写。导入只是预填，下一页必须核对地址和端口。');
+  ImportPage.Add('IPv4 IPv6 HTTP HTTPS：', False);
+  PairPage := CreateInputQueryPage(ImportPage.ID, '授权监听地址',
     '只恢复明确填写的本地监听地址和端口。',
-    '请先退出正在占用这些端口的 ADBlock。地址不启用时填写 -。测试版不从用户配置自动导入。');
+    '请先退出正在占用这些端口的 ADBlock。地址不启用时填写 -。请核对导入内容，确认后才授权。');
   PairPage.Add('IPv4：', False);
   PairPage.Add('IPv6：', False);
   PairPage.Add('HTTP 端口：', False);
@@ -113,10 +117,59 @@ begin
     (H > 0) and (S > 0) and (H <> S);
 end;
 
+function ImportTuple(const Value: String): Boolean;
+var
+  Rest, Token: String;
+  Parts: array[0..3] of String;
+  I, P: Integer;
+begin
+  Result := False;
+  Rest := Trim(Value);
+  if Rest = '' then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if Length(Rest) > 159 then
+    Exit;
+  for I := 0 to 3 do
+  begin
+    P := Pos(' ', Rest);
+    if I < 3 then
+    begin
+      if P < 2 then
+        Exit;
+      Token := Copy(Rest, 1, P - 1);
+      Delete(Rest, 1, P);
+    end
+    else
+    begin
+      if (P <> 0) or (Rest = '') then
+        Exit;
+      Token := Rest;
+    end;
+    Parts[I] := Token;
+  end;
+  if not LiteralToken(Parts[0], False) or not LiteralToken(Parts[1], True) or
+     ((Parts[0] = '-') and (Parts[1] = '-')) or
+     (ValidPort(Parts[2]) = 0) or (ValidPort(Parts[3]) = 0) or
+     (ValidPort(Parts[2]) = ValidPort(Parts[3])) then
+    Exit;
+  for I := 0 to 3 do
+    PairPage.Values[I] := Parts[I];
+  Result := True;
+end;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
-  if CurPageID = PairPage.ID then
+  if CurPageID = ImportPage.ID then
+  begin
+    Result := ImportTuple(ImportPage.Values[0]);
+    if not Result then
+      MsgBox('复制的配置格式不正确。请重新复制，或清空后手动填写。', mbError, MB_OK);
+  end
+  else if CurPageID = PairPage.ID then
   begin
     Result := ValidPair();
     if not Result then

@@ -211,7 +211,16 @@ static DWORD reconfigure_service(const wchar_t *exe,const wchar_t *raw) {
                 WSACleanup();
             }
         }
-        if (!error && wcscmp(old_raw,raw)) {
+        /* An unchanged tuple is not proof of a healthy service. Explicit
+         * reauthorization doubles as a repair of a stopped worker. */
+        if (!error && !wcscmp(old_raw,raw)) {
+            SERVICE_STATUS_PROCESS status={0}; DWORD bytes=0;
+            if (!QueryServiceStatusEx(service,SC_STATUS_PROCESS_INFO,(BYTE *)&status,sizeof(status),&bytes))
+                error=GetLastError();
+            else if (status.dwCurrentState==SERVICE_STOPPED) error=start_checked(service);
+            else if (status.dwCurrentState==SERVICE_START_PENDING) error=service_wait(service,SERVICE_RUNNING,45000);
+            else if (status.dwCurrentState!=SERVICE_RUNNING) error=ERROR_SERVICE_NOT_ACTIVE;
+        } else if (!error) {
             /* Prevent boot scheduling while replacing authorization. A crash
              * mid-transaction leaves a demand-start service, not an automatic
              * service with unvalidated configuration. */

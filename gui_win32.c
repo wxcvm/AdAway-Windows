@@ -3725,6 +3725,23 @@ static bool listener_read(HWND hwnd, char ip[64], char ip6[64], int *http, int *
     return *http && *https && *http!=*https && *http!=g_stats_port && *https!=g_stats_port;
 }
 
+/* Copy only validated address/port text, never a command or executable path.
+ * The privileged installer requires a separate, visible confirmation. */
+static bool restore_copy_tuple(HWND hwnd,const wchar_t *tuple) {
+    size_t bytes=(wcslen(tuple)+1)*sizeof(wchar_t);
+    HGLOBAL mem=GlobalAlloc(GMEM_MOVEABLE,bytes);
+    if (!mem) return false;
+    void *p=GlobalLock(mem);
+    if (!p) { GlobalFree(mem); return false; }
+    memcpy(p,tuple,bytes);
+    GlobalUnlock(mem);
+    if (!OpenClipboard(hwnd)) { GlobalFree(mem); return false; }
+    bool ok=EmptyClipboard() && SetClipboardData(CF_UNICODETEXT,mem)!=NULL;
+    CloseClipboard();
+    if (!ok) GlobalFree(mem);
+    return ok;
+}
+
 /* Inspect the exact tuple from the settings controls. No privileged action is
  * taken from a status check and the user-writable configuration is not trusted
  * as authorization. The candidate installer is not yet distributed. */
@@ -3756,11 +3773,18 @@ static void restore_service_dialog(HWND hwnd) {
     swprintf(message,1000,
         L"%ls\r\n\r\n当前设置：\r\nIPv4：%hs\r\nIPv6：%hs\r\nHTTP：%d / HTTPS：%d\r\n"
         L"自动恢复选项：%ls\r\nSCM 状态：%lu；查询错误：%lu；服务错误：%lu/%lu\r\n\r\n"
-        L"此窗口只读取状态，不申请管理员权限。候选服务安装器尚未正式发布。",
+        L"此窗口不申请管理员权限。候选服务安装器尚未正式发布。%ls",
         summary,*ip ? ip : "-",*ip6 ? ip6 : "-",http,https,enabled ? L"开启" : L"关闭",
         (unsigned long)state.dwCurrentState,(unsigned long)error,
-        (unsigned long)state.dwWin32ExitCode,(unsigned long)state.dwServiceSpecificExitCode);
-    MessageBoxW(hwnd,message,L"开机恢复服务",MB_OK|MB_ICONINFORMATION);
+        (unsigned long)state.dwWin32ExitCode,(unsigned long)state.dwServiceSpecificExitCode,
+        input ? L"" : L"\r\n\r\n是否复制当前授权配置？可粘贴到独立安装器并核对，不会自动安装或修改配置。");
+    int action=MessageBoxW(hwnd,message,L"开机恢复服务",
+        input ? MB_OK|MB_ICONINFORMATION : MB_YESNO|MB_DEFBUTTON2|MB_ICONINFORMATION);
+    if (!input && action==IDYES) {
+        bool ok=lr_format(&requested,raw)==NO_ERROR && restore_copy_tuple(hwnd,raw);
+        MessageBoxW(hwnd,ok ? L"已复制地址和端口；请在管理员安装器中粘贴并核对。"
+            : L"未能复制配置，请重试。",L"开机恢复服务",MB_OK|(ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+    }
 }
 
 static const wchar_t *listener_description(int status) {

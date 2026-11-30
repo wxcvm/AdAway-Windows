@@ -68,8 +68,9 @@ try {
     # Simulate a missing volatile address while the service is stopped.
     Stop-Service -Name $name
     Remove-NetIPAddress -IPAddress $ips[1] -InterfaceIndex 1 -Confirm:$false
-    Start-Service -Name $name
-    (Get-Service $name).WaitForStatus('Running',[TimeSpan]::FromSeconds(45))
+    # The unchanged authorization must repair a stopped worker, not
+    # report success just because the saved tuple already matches.
+    Invoke-Setup @('--reconfigure','-',$ips[1],'18081','18444')
     Assert-Address $ips[1]
     Assert-Running "- $($ips[1]) 18081 18444"
     Invoke-Setup @('--remove')
