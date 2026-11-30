@@ -54,6 +54,17 @@ static inline DWORD lr_parse(const wchar_t *raw, struct lr_config *out) {
     return NO_ERROR;
 }
 
+/* Serializes only a validated tuple. The parser remains the single policy. */
+static inline DWORD lr_format(const struct lr_config *config,wchar_t raw[LR_CONFIG_CAPACITY]) {
+    if (!config || !raw) return ERROR_INVALID_PARAMETER;
+    if (swprintf(raw,LR_CONFIG_CAPACITY,L"%hs %hs %d %d",
+            *config->pair.ipv4 ? config->pair.ipv4 : "-",
+            *config->pair.ipv6 ? config->pair.ipv6 : "-",config->http,config->https)<0)
+        return ERROR_INVALID_DATA;
+    struct lr_config checked;
+    return lr_parse(raw,&checked);
+}
+
 static inline DWORD lr_read(struct lr_config *out) {
     wchar_t raw[LR_CONFIG_CAPACITY]={0};
     DWORD bytes=sizeof(raw);

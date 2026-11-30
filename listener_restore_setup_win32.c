@@ -153,6 +153,89 @@ static DWORD install_service(const wchar_t *exe,const wchar_t *raw) {
     return error;
 }
 
+/* Verify the SCM registration before making any changes. */
+static DWORD verify_service(SC_HANDLE service,const wchar_t *exe,DWORD *start_type) {
+    union { QUERY_SERVICE_CONFIGW alignment; BYTE bytes[8192]; } storage;
+    QUERY_SERVICE_CONFIGW *config=(QUERY_SERVICE_CONFIGW *)storage.bytes;
+    DWORD bytes=0; wchar_t expected[MAX_PATH+4];
+    if (swprintf(expected,MAX_PATH+4,L"\"%ls\"",exe)<0) return ERROR_FILENAME_EXCED_RANGE;
+    if (!QueryServiceConfigW(service,config,sizeof(storage),&bytes)) return GetLastError();
+    if (_wcsicmp(config->lpBinaryPathName,expected)
+            || config->dwServiceType!=SERVICE_WIN32_OWN_PROCESS) return ERROR_ACCESS_DENIED;
+    if (start_type) *start_type=config->dwStartType;
+    return NO_ERROR;
+}
+
+static DWORD set_start_type(SC_HANDLE service,DWORD type) {
+    return ChangeServiceConfigW(service,SERVICE_NO_CHANGE,type,SERVICE_NO_CHANGE,
+        NULL,NULL,NULL,NULL,NULL,NULL,NULL) ? NO_ERROR : GetLastError();
+}
+
+static DWORD config_replace(const wchar_t *raw) {
+    /* Open only the existing, installer-created Parameters key. Do not create
+     * a new key or loosen the ACL on an existing installation. */
+    HKEY key;
+    DWORD error=RegOpenKeyExW(HKEY_LOCAL_MACHINE,LR_CONFIG_KEY,0,KEY_SET_VALUE,&key);
+    if (error) return error;
+    error=RegSetValueExW(key,LR_CONFIG_VALUE,0,REG_SZ,(const BYTE *)raw,
+        (DWORD)((wcslen(raw)+1)*sizeof(wchar_t)));
+    if (!error) error=RegFlushKey(key);
+    RegCloseKey(key);
+    return error;
+}
+
+static DWORD start_checked(SC_HANDLE service) {
+    if (!StartServiceW(service,0,NULL)) return GetLastError();
+    return service_wait(service,SERVICE_RUNNING,45000);
+}
+
+/* Administrator-only operation. The ordinary server must be stopped while
+ * validating the new tuple. We never delete previously existing addresses
+ * during reauthorization; that requires separate ownership-aware cleanup. */
+static DWORD reconfigure_service(const wchar_t *exe,const wchar_t *raw) {
+    SC_HANDLE manager=OpenSCManagerW(NULL,NULL,SC_MANAGER_CONNECT);
+    if (!manager) return GetLastError();
+    SC_HANDLE service=OpenServiceW(manager,LR_SERVICE_NAME,SERVICE_QUERY_CONFIG
+        |SERVICE_QUERY_STATUS|SERVICE_CHANGE_CONFIG|SERVICE_STOP|SERVICE_START);
+    DWORD error=service ? NO_ERROR : GetLastError();
+    if (service) {
+        DWORD old_type=0; struct lr_config previous; wchar_t old_raw[LR_CONFIG_CAPACITY];
+        error=verify_service(service,exe,&old_type);
+        if (!error && old_type!=SERVICE_AUTO_START) error=ERROR_INVALID_STATE;
+        WSADATA data;
+        if (!error) {
+            error=(DWORD)WSAStartup(MAKEWORD(2,2),&data);
+            if (!error) {
+                error=lr_read(&previous);
+                if (!error) error=lr_format(&previous,old_raw);
+                WSACleanup();
+            }
+        }
+        if (!error && wcscmp(old_raw,raw)) {
+            /* Prevent boot scheduling while replacing authorization. A crash
+             * mid-transaction leaves a demand-start service, not an automatic
+             * service with unvalidated configuration. */
+            error=set_start_type(service,SERVICE_DEMAND_START);
+            if (!error) {
+                error=stop_service(service);
+                if (!error) error=config_replace(raw);
+                if (!error) error=start_checked(service);
+                if (!error) error=set_start_type(service,old_type);
+                if (error) {
+                    DWORD rollback=stop_service(service);
+                    if (!rollback) rollback=config_replace(old_raw);
+                    if (!rollback) rollback=start_checked(service);
+                    if (!rollback) rollback=set_start_type(service,old_type);
+                    if (rollback) error=MA_CLEANUP_FAILED;
+                }
+            }
+        }
+        CloseServiceHandle(service);
+    }
+    CloseServiceHandle(manager);
+    return error;
+}
+
 static DWORD remove_service(const wchar_t *exe) {
     SC_HANDLE manager=OpenSCManagerW(NULL,NULL,SC_MANAGER_CONNECT);
     if (!manager) return GetLastError();
@@ -162,13 +245,7 @@ static DWORD remove_service(const wchar_t *exe) {
     if (!service && error==ERROR_SERVICE_DOES_NOT_EXIST) error=NO_ERROR;
     if (service) {
         /* Never remove an unrelated service even if its name collides. */
-        union { QUERY_SERVICE_CONFIGW alignment; BYTE bytes[8192]; } storage;
-        QUERY_SERVICE_CONFIGW *config=(QUERY_SERVICE_CONFIGW *)storage.bytes;
-        DWORD bytes=0; wchar_t expected[MAX_PATH+4];
-        swprintf(expected,MAX_PATH+4,L"\"%ls\"",exe);
-        if (!QueryServiceConfigW(service,config,sizeof(storage),&bytes)) error=GetLastError();
-        else if (_wcsicmp(config->lpBinaryPathName,expected)
-            || config->dwServiceType!=SERVICE_WIN32_OWN_PROCESS) error=ERROR_ACCESS_DENIED;
+        error=verify_service(service,exe,NULL);
         if (!error) error=stop_service(service);
         if (!error && !DeleteService(service)) error=GetLastError();
         CloseServiceHandle(service);
@@ -181,9 +258,10 @@ int wmain(int argc,wchar_t **argv) {
     if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) return (int)GetLastError();
     BOOL install=argc==6 && !wcscmp(argv[1],L"--install");
     BOOL remove=argc==2 && !wcscmp(argv[1],L"--remove");
-    if (!install && !remove) return ERROR_INVALID_PARAMETER;
+    BOOL reconfigure=argc==6 && !wcscmp(argv[1],L"--reconfigure");
+    if (!install && !remove && !reconfigure) return ERROR_INVALID_PARAMETER;
     wchar_t raw[LR_CONFIG_CAPACITY]={0};
-    if (install) {
+    if (install || reconfigure) {
         if (swprintf(raw,LR_CONFIG_CAPACITY,L"%ls %ls %ls %ls",argv[2],argv[3],argv[4],argv[5])<0)
             return ERROR_INVALID_PARAMETER;
         WSADATA data;
@@ -191,17 +269,14 @@ int wmain(int argc,wchar_t **argv) {
         if (error) return (int)error;
         struct lr_config config;
         error=lr_parse(raw,&config);
+        if (!error) error=lr_format(&config,raw);
         WSACleanup();
         if (error) return (int)error;
-        /* Store canonical literals, not user-supplied formatting. */
-        if (swprintf(raw,LR_CONFIG_CAPACITY,L"%hs %hs %d %d",
-                *config.pair.ipv4 ? config.pair.ipv4 : "-",
-                *config.pair.ipv6 ? config.pair.ipv6 : "-",config.http,config.https)<0)
-            return ERROR_INVALID_PARAMETER;
     }
     wchar_t dir[MAX_PATH],exe[MAX_PATH];
     DWORD error=get_paths(dir,exe);
-    if (!error) error=install ? install_service(exe,raw) : remove_service(exe);
+    if (!error) error=install ? install_service(exe,raw)
+        : reconfigure ? reconfigure_service(exe,raw) : remove_service(exe);
     fwprintf(stderr,L"ADBlock Listener Restore setup result: %lu\n",(unsigned long)error);
     return (int)error;
 }
