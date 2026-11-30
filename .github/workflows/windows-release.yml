@@ -157,6 +157,9 @@ jobs:
           ./listener_pair_test.exe
           gcc -std=c11 -Wall -Wextra -Werror -pedantic listener_startup_test.c -lws2_32 -liphlpapi -ladvapi32 -lshell32 -o listener_startup_test.exe
           ./listener_startup_test.exe
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic listener_restore_config_test.c -lws2_32 -liphlpapi -ladvapi32 -o listener_restore_config_test.exe
+          ./listener_restore_config_test.exe
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -static -fstack-protector-strong -Wl,--dynamicbase,--nxcompat,--high-entropy-va listener_restore_service_win32.c -lws2_32 -liphlpapi -ladvapi32 -lshell32 -o listener_restore_service_candidate.exe
           gcc -std=c11 -Wall -Wextra -Werror -pedantic shared-contract/traffic_core_contract_test.c -o core_contract_test.exe
           ./core_contract_test.exe shared-contract/traffic_core_vectors.txt
           gcc -std=c11 -Wall -Wextra -Werror -pedantic shared-contract/rule_norm_test.c -o rule_norm_test.exe
