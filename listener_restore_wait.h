@@ -24,6 +24,26 @@ static inline DWORD lr_status_result(const SERVICE_STATUS_PROCESS *status) {
     return ERROR_SERVICE_NOT_ACTIVE;
 }
 
+/* Nonblocking UI snapshot; reads only service status and authorized config.
+ * Running is an SCM state, not evidence of actual HTTP/HTTPS delivery. */
+static inline DWORD lr_snapshot(struct lr_config *config,SERVICE_STATUS_PROCESS *status) {
+    SC_HANDLE manager=OpenSCManagerW(NULL,NULL,SC_MANAGER_CONNECT);
+    if (!manager) return GetLastError();
+    SC_HANDLE service=OpenServiceW(manager,LR_SERVICE_NAME,SERVICE_QUERY_STATUS);
+    if (!service) {
+        DWORD error=GetLastError();
+        CloseServiceHandle(manager);
+        return error;
+    }
+    DWORD bytes=0,error=NO_ERROR;
+    if (!QueryServiceStatusEx(service,SC_STATUS_PROCESS_INFO,(BYTE *)status,sizeof(*status),&bytes))
+        error=GetLastError();
+    if (!error) error=lr_read(config);
+    CloseServiceHandle(service);
+    CloseServiceHandle(manager);
+    return error;
+}
+
 static inline DWORD lr_wait_registered(const lp_pair *pair,int http,int https,
         bool *present,bool *matched,DWORD timeout_ms) {
     *present=true; *matched=false;
