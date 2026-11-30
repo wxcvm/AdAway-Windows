@@ -15,7 +15,8 @@ struct lr_config {
 };
 
 /* One atomic, versioned REG_SZ value: "<IPv4 or -> <IPv6 or -> <HTTP> <HTTPS>".
- * Only explicit, private literal addresses are accepted; no paths or commands.
+ * Only explicit, private literal addresses and the native IPv6 loopback companion
+ * are accepted; no paths or commands.
  * The installer must protect the service's Parameters key against non-admin writes. */
 static inline DWORD lr_parse(const wchar_t *raw, struct lr_config *out) {
     if (!raw || !out) return ERROR_INVALID_PARAMETER;
@@ -43,7 +44,8 @@ static inline DWORD lr_parse(const wchar_t *raw, struct lr_config *out) {
             || !lp_set(&config.pair,"--listen-ipv6",parts[1])
             || (!*config.pair.ipv4 && !*config.pair.ipv6)
             || (*config.pair.ipv4 && ma_address(config.pair.ipv4,&address)!=4)
-            || (*config.pair.ipv6 && ma_address(config.pair.ipv6,&address)!=6))
+            || (*config.pair.ipv6 && strcmp(config.pair.ipv6,"::1")
+                && ma_address(config.pair.ipv6,&address)!=6))
         return ERROR_INVALID_DATA;
     config.http=la_port(parts[2]); config.https=la_port(parts[3]);
     if (!config.http || !config.https || config.http==config.https

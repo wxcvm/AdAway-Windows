@@ -14,6 +14,9 @@ int main(void) {
     assert(!*config.pair.ipv4);
     assert(lr_parse(L"192.168.1.7 - 80 443",&config)==NO_ERROR);
     assert(!*config.pair.ipv6);
+    assert(lr_parse(L"192.168.1.7 ::1 80 443",&config)==NO_ERROR);
+    assert(!strcmp(config.pair.ipv6,"::1"));
+    assert(lr_parse(L"192.168.1.7 - 80 443",&config)==NO_ERROR);
     const wchar_t *invalid[]={
         L"",L"- - 80 443",L"8.8.8.8 - 80 443",L"0.0.0.0 - 80 443",
         L"- 2001:db8::1 80 443",L"- :: 80 443",L"fd00::7 - 80 443",

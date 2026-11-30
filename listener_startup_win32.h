@@ -2,6 +2,7 @@
 #define ADAWAY_LISTENER_STARTUP_WIN32_H
 #include "managed_listener_address_win32.h"
 #include "listener_pair.h"
+#include "listener_restore_wait.h"
 #include <shellapi.h>
 #include <stdbool.h>
 
@@ -43,7 +44,8 @@ static inline int ms_cli(int argc,char **argv) {
 
 /* Called once per real server startup, never by diagnostics or editing.
  * Fixed arguments, no paths/commands from settings. Normal server stays at
- * its original privilege level. UAC is needed only while addresses are absent. */
+ * its original privilege level. A registered restore service owns automatic
+ * recovery; legacy standalone installs keep their original explicit helper. */
 static inline DWORD ms_startup(const lp_pair *saved,const char *legacy,bool all,int http,int https) {
     lp_pair pair=*saved;
     if (!pair.explicit_pair) {
@@ -52,6 +54,11 @@ static inline DWORD ms_startup(const lp_pair *saved,const char *legacy,bool all,
         snprintf(pair.ipv6,64,"%s",family ? family==6 ? normalized : "" : all ? "::" : "::1");
     }
     WSADATA data; if (WSAStartup(MAKEWORD(2,2),&data)) return ERROR_NOT_SUPPORTED;
+    bool service_present=false,service_matched=false;
+    DWORD service_error=lr_wait_registered(&pair,http,https,&service_present,&service_matched,45000);
+    /* Let an authorized pending service finish before probing the same ports.
+     * The caller logs errors and leaves response listeners stopped. */
+    if (service_matched && service_error) { WSACleanup(); return service_error; }
     const char *targets[2]={pair.ipv4,pair.ipv6}; bool missing=false;
     DWORD status=NO_ERROR;
     for (int i=0;i<2;i++) if (*targets[i]) {
@@ -64,6 +71,9 @@ static inline DWORD ms_startup(const lp_pair *saved,const char *legacy,bool all,
     }
     WSACleanup();
     if (status || !missing) return status;
+    /* Never fall back to runas for a registered service, including mismatched,
+     * unreadable or failed configuration. A real probe must succeed. */
+    if (service_present) return service_error ? service_error : ERROR_ADDRESS_NOT_ASSOCIATED;
     wchar_t exe[32768],args[256]; DWORD length=GetModuleFileNameW(NULL,exe,32768);
     if (!length || length>=32768) return ERROR_FILENAME_EXCED_RANGE;
     swprintf(args,256,L"--ensure-listener-addresses %hs %hs %d %d",
