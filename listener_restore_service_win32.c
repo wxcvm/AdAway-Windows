@@ -1,6 +1,5 @@
 #define _WIN32_WINNT 0x0A00
-#include "listener_restore_config.h"
-#include "listener_startup_win32.h"
+#include "listener_restore_address.h"
 
 /* SCM-only worker. No GUI, resources folder, network server or IPC command
  * execution. Install only from an administrator-protected location. */
@@ -48,11 +47,11 @@ static void WINAPI service_main(DWORD argc,LPWSTR *argv) {
         struct lr_config config;
         error=lr_read(&config);
         if (!error) {
-            /* ms_prepare validates both ports and rolls back only addresses
-             * created by this attempt. No fallback to other interfaces. */
+            /* The service restores addresses only. Port availability and
+             * ownership are checked by the ordinary server at binding time. */
             for (unsigned attempt=0;attempt<4;attempt++) {
                 report(SERVICE_START_PENDING,NO_ERROR,15000);
-                error=ms_prepare(config.pair.ipv4,config.pair.ipv6,config.http,config.https);
+                error=lr_restore_addresses(&config.pair);
                 if (!error || !retryable(error) || attempt==3) break;
                 Sleep(1500);
             }

@@ -189,9 +189,9 @@ static DWORD start_checked(SC_HANDLE service) {
     return service_wait(service,SERVICE_RUNNING,45000);
 }
 
-/* Administrator-only operation. The ordinary server must be stopped while
- * validating the new tuple. We never delete previously existing addresses
- * during reauthorization; that requires separate ownership-aware cleanup. */
+/* Administrator-only operation. Existing listeners may remain bound: the
+ * worker validates address restoration, not HTTP/HTTPS port ownership.
+ * We never delete previously existing addresses during reauthorization. */
 static DWORD reconfigure_service(const wchar_t *exe,const wchar_t *raw) {
     SC_HANDLE manager=OpenSCManagerW(NULL,NULL,SC_MANAGER_CONNECT);
     if (!manager) return GetLastError();

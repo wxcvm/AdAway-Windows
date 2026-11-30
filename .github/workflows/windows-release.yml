@@ -168,6 +168,11 @@ jobs:
           gcc -std=c11 -Wall -Wextra -Werror -pedantic shared-contract/rule_norm_test.c -o rule_norm_test.exe
           ./rule_norm_test.exe shared-contract/rule_vectors.txt
 
+      - name: Test real listener restore SCM lifecycle on hosted Windows
+        if: runner.environment == 'github-hosted'
+        shell: pwsh
+        run: ./tools/test-listener-restore-service.ps1
+
       - name: Test isolated dual-stack forwarding and cancellation recovery
         shell: msys2 {0}
         run: |
