@@ -1247,6 +1247,12 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'installer build failed' }
           }
           Get-ChildItem dist-installer
+          # Compile only; the privileged candidate is intentionally not a release asset.
+          & $compiler installer-listener-restore.iss
+          if ($LASTEXITCODE -ne 0) { throw 'listener restore candidate installer build failed' }
+          if (-not (Test-Path 'dist-service-candidate/adblock-listener-restore-candidate.exe')) {
+            throw 'listener restore candidate installer missing'
+          }
 
       - name: Test production identity in-place upgrade and preserved data
         shell: pwsh

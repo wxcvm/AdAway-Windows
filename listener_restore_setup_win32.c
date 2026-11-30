@@ -54,6 +54,12 @@ static DWORD get_paths(wchar_t dir[MAX_PATH],wchar_t exe[MAX_PATH]) {
         return ERROR_FILENAME_EXCED_RANGE;
     DWORD length=GetModuleFileNameW(NULL,self,MAX_PATH);
     if (!length || length>=MAX_PATH || _wcsicmp(self,expected)) return ERROR_ACCESS_DENIED;
+    /* The system-resolved Program Files root must not itself be a junction.
+     * The installer must also establish a trusted parent chain before copying. */
+    DWORD attrs=GetFileAttributesW(root);
+    if (attrs==INVALID_FILE_ATTRIBUTES) return GetLastError();
+    if (!(attrs&FILE_ATTRIBUTE_DIRECTORY) || (attrs&FILE_ATTRIBUTE_REPARSE_POINT))
+        return ERROR_ACCESS_DENIED;
     DWORD error=protected_file(dir,TRUE);
     if (!error) error=protected_file(exe,FALSE);
     if (!error) error=protected_file(self,FALSE);
