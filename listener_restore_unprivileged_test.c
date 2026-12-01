@@ -26,19 +26,28 @@ int main(void) {
     if (error!=ERROR_ACCESS_DENIED) return fail("registry write right was not denied",error);
     SC_HANDLE manager=OpenSCManagerW(NULL,NULL,SC_MANAGER_CONNECT);
     if (!manager) return fail("SCM read",GetLastError());
-    SC_HANDLE service=OpenServiceW(manager,LR_SERVICE_NAME,SERVICE_CHANGE_CONFIG);
-    error=service ? NO_ERROR : GetLastError();
-    if (service) CloseServiceHandle(service);
+    const DWORD prohibited[]={SERVICE_CHANGE_CONFIG,SERVICE_START,SERVICE_STOP,DELETE,WRITE_DAC};
+    for (size_t i=0;i<sizeof(prohibited)/sizeof(prohibited[0]);i++) {
+        SC_HANDLE service=OpenServiceW(manager,LR_SERVICE_NAME,prohibited[i]);
+        error=service ? NO_ERROR : GetLastError();
+        if (service) CloseServiceHandle(service);
+        if (error!=ERROR_ACCESS_DENIED) {
+            CloseServiceHandle(manager);
+            return fail("SCM privileged right was not denied",error);
+        }
+    }
     CloseServiceHandle(manager);
-    if (error!=ERROR_ACCESS_DENIED) return fail("SCM change right was not denied",error);
     wchar_t dir[MAX_PATH],exe[MAX_PATH],helper[MAX_PATH];
     error=lr_protected_paths(dir,exe,helper);
     if (error) return fail("read protected installed paths",error);
-    HANDLE file=CreateFileW(helper,FILE_WRITE_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
-        NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
-    error=file==INVALID_HANDLE_VALUE ? GetLastError() : NO_ERROR;
-    if (file!=INVALID_HANDLE_VALUE) CloseHandle(file);
-    if (error!=ERROR_ACCESS_DENIED) return fail("helper write right was not denied",error);
+    const wchar_t *binaries[]={helper,exe};
+    for (size_t i=0;i<sizeof(binaries)/sizeof(binaries[0]);i++) {
+        HANDLE file=CreateFileW(binaries[i],FILE_WRITE_DATA|WRITE_DAC|DELETE,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+        error=file==INVALID_HANDLE_VALUE ? GetLastError() : NO_ERROR;
+        if (file!=INVALID_HANDLE_VALUE) CloseHandle(file);
+        if (error!=ERROR_ACCESS_DENIED) return fail("protected binary modification was not denied",error);
+    }
     WSADATA wsa;
     error=(DWORD)WSAStartup(MAKEWORD(2,2),&wsa);
     if (error) return fail("WSAStartup",error);
@@ -51,6 +60,25 @@ int main(void) {
         return fail("read actual authorized service config",error ? error : ERROR_INVALID_DATA);
     error=ms_startup(&config.pair,"",false,config.http,config.https);
     if (error) return fail("standard user real startup coordination",error);
-    puts("Non-elevated token, registry/SCM/file write denial and read-only startup coordination passed");
+    /* Wrong authorization and missing address: the registered service must
+     * prevent the old automatic runas path, even for an otherwise valid ULA. */
+    lp_pair mismatched=config.pair;
+    snprintf(mismatched.ipv6,sizeof(mismatched.ipv6),"%s","fd42:96:abdc::7a");
+    WSADATA check;
+    error=(DWORD)WSAStartup(MAKEWORD(2,2),&check);
+    if (error) return fail("WSAStartup for negative case",error);
+    SOCKADDR_INET address; MIB_UNICASTIPADDRESS_ROW row;
+    if (!ma_address(mismatched.ipv6,&address) || ma_find(&address,&row)!=ERROR_NOT_FOUND) {
+        WSACleanup(); return fail("negative fixture address is not absent",ERROR_ALREADY_EXISTS);
+    }
+    WSACleanup();
+    error=ms_startup(&mismatched,"",false,config.http,config.https);
+    if (error!=ERROR_INVALID_DATA) return fail("mismatched authorization did not fail closed",error);
+    error=(DWORD)WSAStartup(MAKEWORD(2,2),&check);
+    if (error) return fail("WSAStartup after negative case",error);
+    DWORD found=ma_find(&address,&row);
+    WSACleanup();
+    if (found!=ERROR_NOT_FOUND) return fail("negative address unexpectedly appeared",found);
+    puts("Non-elevated token, registry/SCM/file write denial, startup coordination and mismatch rejection passed");
     return 0;
 }

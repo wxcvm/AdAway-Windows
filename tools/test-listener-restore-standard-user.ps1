@@ -48,7 +48,22 @@ try {
     $process=Get-CimInstance Win32_Process -Filter "ProcessId=$($server.Id)"
     $owner=Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid
     if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $user.SID.Value) { throw 'Unexpected webserver process identity' }
-    Write-Host 'Actual installed service + non-admin Webserver + fresh HTTP receipt passed'
+    # Verify HTTPS with an explicit fixture CA and original DNS identity.
+    # Do not import a CA from the standard-user directory into machine trust.
+    $ca=Join-Path $resources 'localhost-2410.crt'
+    if (-not (Test-Path -LiteralPath $ca)) { throw 'Actual Webserver did not produce its CA certificate' }
+    $nonce=[Guid]::NewGuid().ToString('N')
+    $curl=Join-Path $env:SystemRoot 'System32/curl.exe'
+    if (-not (Test-Path -LiteralPath $curl)) { throw 'Windows curl not available for strict TLS test' }
+    $target="localhost:18449:[$Ip]"
+    $uri="https://localhost:18449/adaway-listener-probe/$nonce"
+    $headers=Join-Path $fixture 'https-headers.txt'
+    $body=Join-Path $fixture 'https-body.txt'
+    & $curl --silent --show-error --fail --noproxy '*' --connect-timeout 5 --max-time 10 --cacert $ca --resolve $target --dump-header $headers --output $body $uri
+    if ($LASTEXITCODE -ne 0) { throw "Strict HTTPS receipt failed: curl $LASTEXITCODE" }
+    if ((Get-Content -LiteralPath $body -Raw) -cne "adaway-listener:$nonce") { throw 'HTTPS returned the wrong nonce' }
+    if ((Get-Content -LiteralPath $headers -Raw) -notmatch "(?im)^X-AdAway-Listener-Probe:\s*$nonce\s*$") { throw 'HTTPS probe header missing' }
+    Write-Host 'Actual installed service + non-admin Webserver + fresh HTTP and strict HTTPS receipts passed'
 } finally {
     foreach ($process in @($server,$child)) {
         if ($process -and -not $process.HasExited) {
