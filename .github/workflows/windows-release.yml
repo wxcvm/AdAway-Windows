@@ -1415,6 +1415,50 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # This package is not a release or an automatic update. Publish only
+      # a test artifact for the same-repository PR, after every preceding test
+      # (including actual installation, standard-user receipts and uninstall)
+      # succeeds. Never include the silent CI fixture or private key material.
+      - name: Prepare listener restore manual acceptance package
+        if: success() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/listener-restore-service-96'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = 'listener-restore-acceptance'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $files = @(
+            'dist-service-candidate/adblock-listener-restore-candidate.exe',
+            'adblock-webserver-win64.zip',
+            'tools/verify-listener-restore-boot.ps1',
+            'docs/listener-restore-reboot-acceptance.md'
+          )
+          foreach ($file in $files) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing acceptance file: $file" }
+            Copy-Item -LiteralPath $file -Destination $out
+          }
+          $info = [ordered]@{
+            purpose = 'MANUAL TEST ONLY - not an official release or update'
+            commit = (git rev-parse HEAD)
+            pull_request_head = "${{ github.event.pull_request.head.sha }}"
+            run_id = $env:GITHUB_RUN_ID
+            signature_status = (Get-AuthenticodeSignature -LiteralPath (Join-Path $out 'adblock-listener-restore-candidate.exe')).Status.ToString()
+            reboot_verified = $false
+            adguard_verified = $false
+          }
+          $info | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'BUILD-INFO.json') -Encoding utf8
+          Get-ChildItem -LiteralPath $out -File | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+
+      - name: Upload listener restore manual acceptance package (PR only)
+        if: success() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/listener-restore-service-96'
+        uses: actions/upload-artifact@v4
+        with:
+          name: listener-restore-manual-acceptance
+          path: listener-restore-acceptance/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Publish Windows Release (ZIP and installer; unsigned when configured)
         if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/publish/win11-webserver-v'))
         shell: bash

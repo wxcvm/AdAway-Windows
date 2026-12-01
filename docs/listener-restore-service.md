@@ -69,3 +69,7 @@
 ## 第十四阶段：实装成功、HTTPS 客户端差异与真机验收
 
 46553881477 日志确认目录准备/ACL 密封返回 0，Inno 安装完成，SCM 自动运行、授权与地址一致，标准用户权限负向检查及真实 HTTP 请求通过。后续 Windows 自带 Schannel curl 返回 60 / revocation status unknown；未到正常 Inno 卸载验收。改为使用已固定版本的 OpenSSL 原生回执客户端，独立测试构建的显式 fixture CA 参数保持证书链、主机名、TLS 及新鲜 nonce 检查，增加错误证书身份拒绝验证；不改产品 TLS、Windows 信任库或系统撤销策略。此模式只是本地 CA 离线链/名称验证，不证明 Schannel 客户端策略通过。新增 Windows 11 两次实际重启的只读证据采集及验收文档，不能检测 UAC 安全桌面或代替 AdGuard 实机请求。新改动尚待 CI，未发布。
+
+## 第十五阶段：可复现的真机验收附件
+
+新增仅本仓库指定 PR 分支完整前置 CI 成功后生成的 `listener-restore-manual-acceptance` Actions 附件。只收集正常候选安装器、普通 ZIP、只读验收脚本和说明，附提交、运行号、真实签名状态及 SHA256。排除静默 CI fixture，不发布到 Release/feed，不自动安装。附件明确标记重启和 AdGuard 尚未验证；不将哈希视为代码签名。为避免取消 46555180396 的验收，本轮先独立分支暂存，待 CI 结论后推进 PR。

@@ -31,3 +31,7 @@
 保持原有设置，记录失败步骤、错误码、服务状态和候选版本；不要通过关闭 UAC、自动提权主程序或放宽文件权限掩盖问题。只读工具不安装、不启动或停止服务、不创建地址、不更改信任库。需要回退时，由管理员使用经过验证的独立卸载流程，普通 Adblock 继续按原版方式运行。
 
 Windows curl 使用 Schannel 时，本地 CA 可能因撤销状态未知而拒绝 HTTPS；记录该失败，不关闭证书校验。CI 的显式 CA OpenSSL 回执只证明离线链和名称，不能替代用户客户端信任验收。
+
+## 测试附件来源
+
+仅在本仓库的 #97 对应分支完整 CI 通过后生成 Actions 附件 `listener-restore-manual-acceptance`。其中包含独立候选安装器、普通 Webserver ZIP、验收脚本、文档、BUILD-INFO.json 和 SHA256SUMS.txt。先核对 Actions 来源、提交与 SHA256；哈希仅用于完整性核对，不等同于 Authenticode 签名。候选包未签名时应明确记录，限受控测试机，不分发到日常用户或自动更新源。附件不包含静默 CI fixture，不证明真实重启或 AdGuard 验收完成。
