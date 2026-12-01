@@ -80,6 +80,13 @@ try {
     Invoke-Setup @('--reconfigure','-',$ips[1],'18081','18444')
     Assert-Address $ips[1]
     Assert-Running "- $($ips[1]) 18081 18444"
+    # Simulate interruption after switching SCM to demand-start, then
+    # explicitly authorize the same validated tuple to repair boot mode.
+    Set-Service -Name $name -StartupType Manual
+    Stop-Service -Name $name
+    Invoke-Setup @('--reconfigure','-',$ips[1],'18081','18444')
+    Assert-Running "- $($ips[1]) 18081 18444"
+    Assert-Address $ips[1]
     Invoke-Setup @('--remove')
     if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'Service still registered after remove' }
     Write-Host 'Real SCM lifecycle, active-port restart, reauthorization and missing address recovery passed'
