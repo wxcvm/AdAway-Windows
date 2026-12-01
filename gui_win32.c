@@ -55,6 +55,7 @@
 #include "listener_conflict_win32.h"
 #include "managed_listener_address_win32.h"
 #include "listener_restore_wait.h"
+#include "listener_restore_path.h"
 #include "listener_arrival_dialog_win32.h"
 #include "control_http_result.h"
 #include "dashboard_response.h"
@@ -3742,6 +3743,8 @@ static bool restore_copy_tuple(HWND hwnd,const wchar_t *tuple) {
     return ok;
 }
 
+static void restore_authorize(HWND hwnd,const struct lr_config *config);
+
 /* Inspect the exact tuple from the settings controls. No privileged action is
  * taken from a status check and the user-writable configuration is not trusted
  * as authorization. The candidate installer is not yet distributed. */
@@ -3769,18 +3772,24 @@ static void restore_service_dialog(HWND hwnd) {
         summary=L"服务正在启动，尚未确认就绪。";
     else if (!error) summary=L"服务已注册但未运行；请检查 Windows 服务状态。";
     bool enabled=SendDlgItemMessageW(hwnd,IDC_AUTO_CREATE,BM_GETCHECK,0,0)==BST_CHECKED;
+    bool needs_authorization=!input && !error && enabled &&
+        (!lr_matches(&authorized,&requested.pair,http,https) || state.dwCurrentState==SERVICE_STOPPED);
     wchar_t message[1000];
     swprintf(message,1000,
         L"%ls\r\n\r\n当前设置：\r\nIPv4：%hs\r\nIPv6：%hs\r\nHTTP：%d / HTTPS：%d\r\n"
         L"自动恢复选项：%ls\r\nSCM 状态：%lu；查询错误：%lu；服务错误：%lu/%lu\r\n\r\n"
-        L"此窗口不申请管理员权限。候选服务安装器尚未正式发布。%ls",
+        L"首次安装仍使用独立服务安装器。%ls",
         summary,*ip ? ip : "-",*ip6 ? ip6 : "-",http,https,enabled ? L"开启" : L"关闭",
         (unsigned long)state.dwCurrentState,(unsigned long)error,
         (unsigned long)state.dwWin32ExitCode,(unsigned long)state.dwServiceSpecificExitCode,
-        input ? L"" : L"\r\n\r\n是否复制当前授权配置？可粘贴到独立安装器并核对，不会自动安装或修改配置。");
+        input ? L"" : needs_authorization
+            ? L"\r\n\r\n是否为已安装服务重新授权或修复？需要管理员确认。"
+            : L"\r\n\r\n是否复制当前授权配置？可粘贴到独立安装器并核对，不会自动安装或修改配置。");
     int action=MessageBoxW(hwnd,message,L"开机恢复服务",
         input ? MB_OK|MB_ICONINFORMATION : MB_YESNO|MB_DEFBUTTON2|MB_ICONINFORMATION);
-    if (!input && action==IDYES) {
+    if (needs_authorization && action==IDYES) {
+        restore_authorize(hwnd,&requested);
+    } else if (!input && action==IDYES) {
         bool ok=lr_format(&requested,raw)==NO_ERROR && restore_copy_tuple(hwnd,raw);
         MessageBoxW(hwnd,ok ? L"已复制地址和端口；请在管理员安装器中粘贴并核对。"
             : L"未能复制配置，请重试。",L"开机恢复服务",MB_OK|(ok ? MB_ICONINFORMATION : MB_ICONWARNING));
@@ -3833,12 +3842,69 @@ static bool listener_validate(HWND hwnd, bool explicit_check) {
     return valid;
 }
 
-struct address_job { HWND hwnd; char ip[64]; int http,https; bool remove; DWORD result; };
+struct address_job { HWND hwnd; char ip[64]; int http,https; bool remove,restore; DWORD result; struct lr_config requested; };
 
 static void address_controls(HWND hwnd,bool busy) {
     const int ids[]={IDC_BIND_IP,IDC_BIND_IPV6,IDC_AUTO_CREATE,IDC_LOOP_PAIR,IDC_CREATE_IPV6,IDC_REMOVE_IPV6,IDC_BIND_CHK,IDC_HTTP_EDIT,IDC_HTTPS_EDIT,IDC_CREATE_ADDRESS,
         IDC_REMOVE_ADDRESS,IDC_SAVE,IDC_RESTART,IDC_CHECK_LISTEN,IDC_FIXPORT,IDC_RESTORE_STATUS};
     for (size_t i=0;i<sizeof(ids)/sizeof(ids[0]);i++) EnableWindow(GetDlgItem(hwnd,ids[i]),!busy);
+}
+
+static DWORD WINAPI restore_authorize_worker(void *opaque) {
+    struct address_job *job=(struct address_job *)opaque;
+    wchar_t dir[MAX_PATH],exe[MAX_PATH],helper[MAX_PATH],system[MAX_PATH],raw[LR_CONFIG_CAPACITY],args[256];
+    WSADATA data;
+    job->result=(DWORD)WSAStartup(MAKEWORD(2,2),&data);
+    if (!job->result) {
+        job->result=lr_protected_paths(dir,exe,helper);
+        if (!job->result) job->result=lr_format(&job->requested,raw);
+        if (!job->result) {
+            UINT n=GetSystemDirectoryW(system,MAX_PATH);
+            if (!n || n>=MAX_PATH || swprintf(args,256,L"--authorize %ls",raw)<0)
+                job->result=ERROR_INVALID_DATA;
+        }
+        if (!job->result) {
+            SHELLEXECUTEINFOW request={0};
+            request.cbSize=sizeof(request);
+            request.fMask=SEE_MASK_NOCLOSEPROCESS|SEE_MASK_NOASYNC|SEE_MASK_FLAG_NO_UI;
+            request.lpVerb=L"runas"; request.lpFile=helper; request.lpParameters=args;
+            request.lpDirectory=system; request.nShow=SW_HIDE;
+            if (!ShellExecuteExW(&request)) job->result=GetLastError();
+            else if (!request.hProcess) job->result=ERROR_INVALID_HANDLE;
+            else {
+                /* Wait for the explicit operation to finish; never tell the UI
+                 * it failed while the elevated helper is still changing state. */
+                if (WaitForSingleObject(request.hProcess,INFINITE)!=WAIT_OBJECT_0
+                        || !GetExitCodeProcess(request.hProcess,&job->result)) job->result=GetLastError();
+                CloseHandle(request.hProcess);
+            }
+        }
+        if (!job->result) {
+            struct lr_config verified={0}; SERVICE_STATUS_PROCESS state={0};
+            job->result=lr_snapshot(&verified,&state);
+            if (!job->result && (!lr_matches(&verified,&job->requested.pair,
+                    job->requested.http,job->requested.https) || state.dwCurrentState!=SERVICE_RUNNING))
+                job->result=ERROR_INVALID_STATE;
+        }
+        WSACleanup();
+    }
+    if (!PostMessageW(job->hwnd,WM_APP_ADDRESS_DONE,0,(LPARAM)job)) free(job);
+    return 0;
+}
+
+static void restore_authorize(HWND hwnd,const struct lr_config *config) {
+    if (s_address_busy) return;
+    struct address_job *job=(struct address_job *)calloc(1,sizeof(*job));
+    if (!job) return;
+    job->hwnd=hwnd; job->restore=true; job->requested=*config;
+    s_address_busy=true; address_controls(hwnd,true); KillTimer(hwnd,3);
+    SetDlgItemTextW(hwnd,IDC_LISTEN_STATUS,L"正在等待管理员确认服务授权…");
+    HANDLE thread=CreateThread(NULL,0,restore_authorize_worker,job,0,NULL);
+    if (thread) CloseHandle(thread);
+    else {
+        free(job); s_address_busy=false; address_controls(hwnd,false);
+        SetDlgItemTextW(hwnd,IDC_LISTEN_STATUS,L"无法启动授权任务，未修改配置。");
+    }
 }
 
 static DWORD WINAPI address_worker(void *opaque) {
@@ -5582,6 +5648,14 @@ static LRESULT CALLBACK gui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         struct address_job *job=(struct address_job *)lp;
         s_address_busy=false; address_controls(hwnd,false);
         if (!job) return 0;
+        if (job->restore) {
+            wchar_t result[600];
+            if (!job->result) swprintf(result,600,L"服务授权与当前编辑配置一致，且服务正在运行。请检测端口并保存设置；未自动修改普通程序配置。");
+            else if (job->result==ERROR_CANCELLED) swprintf(result,600,L"已取消授权，未确认任何服务变更。");
+            else swprintf(result,600,L"服务授权未确认（错误 %lu）。请重新检查服务状态；普通程序设置未自动保存。",(unsigned long)job->result);
+            SetDlgItemTextW(hwnd,IDC_LISTEN_STATUS,result); free(job);
+            InvalidateRect(hwnd,NULL,FALSE); return 0;
+        }
         wchar_t message[600];
         if (job->result==NO_ERROR) swprintf(message,600,job->remove
             ? L"已移除托管地址 %hs；系统和其他软件的地址未改变。"

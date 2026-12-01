@@ -47,6 +47,13 @@ try {
     Copy-Item -LiteralPath 'listener_restore_service_candidate.exe' -Destination $worker
     Set-ProtectedAcl $setup $false
     Set-ProtectedAcl $worker $false
+    # The privileged helper rejects a writable binary before SCM changes.
+    $acl = Get-Acl -LiteralPath $worker
+    $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)')
+    Set-Acl -LiteralPath $worker -AclObject $acl
+    Invoke-Setup @('--install','-',$ips[0],'18080','18443') $false
+    if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'Unsafe binary created a service' }
+    Set-ProtectedAcl $worker $false
     Invoke-Setup @('--install','-',$ips[0],'18080','18443')
     Assert-Running "- $($ips[0]) 18080 18443"
     Assert-Address $ips[0]
