@@ -194,6 +194,107 @@ static DWORD reconfigure_service(const wchar_t *exe,const wchar_t *raw) {
     return error;
 }
 
+/* Candidate worker maintenance: only an administrator-staged binary in the
+ * existing protected directory. No network download, arbitrary source path,
+ * replacement of the running setup helper, or ordinary updater integration. */
+static DWORD maintenance_paths(const wchar_t *dir,wchar_t stage[MAX_PATH],wchar_t backup[MAX_PATH]) {
+    if (swprintf(stage,MAX_PATH,L"%ls\\listener_restore_service.next.exe",dir)<0
+            || swprintf(backup,MAX_PATH,L"%ls\\listener_restore_service.previous.exe",dir)<0)
+        return ERROR_FILENAME_EXCED_RANGE;
+    return NO_ERROR;
+}
+
+static DWORD replace_worker(const wchar_t *source,const wchar_t *target) {
+    /* SCM STOPPED may be reported just before the process handle is released. */
+    for (unsigned i=0;i<30;i++) {
+        if (MoveFileExW(source,target,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+            return NO_ERROR;
+        DWORD error=GetLastError();
+        if (error!=ERROR_SHARING_VIOLATION && error!=ERROR_ACCESS_DENIED) return error;
+        Sleep(100);
+    }
+    return ERROR_SHARING_VIOLATION;
+}
+
+static DWORD rollback_worker(SC_HANDLE service,const wchar_t *exe,wchar_t *backup) {
+    DWORD error=protected_file(backup,FALSE);
+    if (!error) error=set_start_type(service,SERVICE_DEMAND_START);
+    if (!error) error=stop_service(service);
+    /* Keep the backup until the old service has been restarted successfully. */
+    if (!error && !CopyFileW(backup,exe,FALSE)) error=GetLastError();
+    if (!error) error=protected_file((wchar_t *)exe,FALSE);
+    if (!error) error=start_checked(service);
+    if (!error) error=set_start_type(service,SERVICE_AUTO_START);
+    if (!error && !DeleteFileW(backup)) error=GetLastError();
+    return error;
+}
+
+static DWORD maintain_worker(const wchar_t *dir,const wchar_t *exe,BOOL recover) {
+    wchar_t stage[MAX_PATH],backup[MAX_PATH];
+    DWORD error=maintenance_paths(dir,stage,backup);
+    if (error) return error;
+    if (recover) {
+        error=protected_file(backup,FALSE);
+        if (error) return error;
+    } else {
+        error=protected_file(stage,FALSE);
+        if (error) return error;
+        DWORD attrs=GetFileAttributesW(backup);
+        if (attrs!=INVALID_FILE_ATTRIBUTES) return ERROR_ALREADY_EXISTS;
+        if (GetLastError()!=ERROR_FILE_NOT_FOUND) return ERROR_ACCESS_DENIED;
+    }
+    SC_HANDLE manager=OpenSCManagerW(NULL,NULL,SC_MANAGER_CONNECT);
+    if (!manager) return GetLastError();
+    SC_HANDLE service=OpenServiceW(manager,LR_SERVICE_NAME,SERVICE_QUERY_CONFIG
+        |SERVICE_QUERY_STATUS|SERVICE_CHANGE_CONFIG|SERVICE_START|SERVICE_STOP);
+    error=service ? NO_ERROR : GetLastError();
+    if (service) {
+        DWORD type=0;
+        error=verify_service(service,exe,&type);
+        if (!error && type!=SERVICE_AUTO_START && !(recover && type==SERVICE_DEMAND_START))
+            error=ERROR_INVALID_STATE;
+        if (!error && recover) {
+            error=rollback_worker(service,exe,backup);
+            if (error) error=MA_CLEANUP_FAILED;
+        } else if (!error) {
+            /* First establish a protected backup, then disable automatic
+             * boot scheduling for the replacement transaction. */
+            if (!CopyFileW(exe,backup,TRUE)) error=GetLastError();
+            if (!error) {
+                error=protected_file(backup,FALSE);
+                if (error) {
+                    if (!DeleteFileW(backup)) error=MA_CLEANUP_FAILED;
+                } else {
+                    error=set_start_type(service,SERVICE_DEMAND_START);
+                    if (!error) error=stop_service(service);
+                    if (!error) error=replace_worker(stage,exe);
+                    if (!error) error=protected_file((wchar_t *)exe,FALSE);
+                    if (!error) error=start_checked(service);
+                    if (!error) error=set_start_type(service,SERVICE_AUTO_START);
+                    if (error) {
+                        DWORD rollback=rollback_worker(service,exe,backup);
+                        if (rollback) error=MA_CLEANUP_FAILED;
+                    } else if (!DeleteFileW(backup)) error=MA_CLEANUP_FAILED;
+                }
+            }
+        }
+        CloseServiceHandle(service);
+    }
+    CloseServiceHandle(manager);
+    return error;
+}
+
+/* Serialize lifecycle operations in the protected directory. A handle-backed
+ * lock is automatically removed when the process exits. */
+static HANDLE lifecycle_lock(const wchar_t *dir) {
+    wchar_t path[MAX_PATH];
+    if (swprintf(path,MAX_PATH,L"%ls\\listener_restore.lock",dir)<0) {
+        SetLastError(ERROR_FILENAME_EXCED_RANGE); return INVALID_HANDLE_VALUE;
+    }
+    return CreateFileW(path,GENERIC_READ|GENERIC_WRITE|DELETE,0,NULL,CREATE_NEW,
+        FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,NULL);
+}
+
 static DWORD remove_service(const wchar_t *exe) {
     SC_HANDLE manager=OpenSCManagerW(NULL,NULL,SC_MANAGER_CONNECT);
     if (!manager) return GetLastError();
@@ -218,7 +319,9 @@ int wmain(int argc,wchar_t **argv) {
     BOOL remove=argc==2 && !wcscmp(argv[1],L"--remove");
     BOOL interactive=argc==6 && !wcscmp(argv[1],L"--authorize");
     BOOL reconfigure=interactive || (argc==6 && !wcscmp(argv[1],L"--reconfigure"));
-    if (!install && !remove && !reconfigure) return ERROR_INVALID_PARAMETER;
+    BOOL upgrade=argc==2 && !wcscmp(argv[1],L"--upgrade-worker");
+    BOOL recover=argc==2 && !wcscmp(argv[1],L"--rollback-worker");
+    if (!install && !remove && !reconfigure && !upgrade && !recover) return ERROR_INVALID_PARAMETER;
     wchar_t raw[LR_CONFIG_CAPACITY]={0};
     if (install || reconfigure) {
         if (swprintf(raw,LR_CONFIG_CAPACITY,L"%ls %ls %ls %ls",argv[2],argv[3],argv[4],argv[5])<0)
@@ -241,8 +344,17 @@ int wmain(int argc,wchar_t **argv) {
         if (MessageBoxW(NULL,prompt,L"ADBlock 管理员授权",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES)
             return ERROR_CANCELLED;
     }
-    if (!error) error=install ? install_service(exe,raw)
-        : reconfigure ? reconfigure_service(exe,raw) : remove_service(exe);
+    if (!error) {
+        HANDLE lock=lifecycle_lock(dir);
+        if (lock==INVALID_HANDLE_VALUE) error=GetLastError();
+        else {
+            error=install ? install_service(exe,raw)
+                : reconfigure ? reconfigure_service(exe,raw)
+                : (upgrade || recover) ? maintain_worker(dir,exe,recover)
+                : remove_service(exe);
+            CloseHandle(lock);
+        }
+    }
     fwprintf(stderr,L"ADBlock Listener Restore setup result: %lu\n",(unsigned long)error);
     return (int)error;
 }

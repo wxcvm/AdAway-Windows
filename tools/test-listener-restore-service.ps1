@@ -80,6 +80,24 @@ try {
     Invoke-Setup @('--reconfigure','-',$ips[1],'18081','18444')
     Assert-Address $ips[1]
     Assert-Running "- $($ips[1]) 18081 18444"
+    # Candidate maintenance is manual and confined to the protected directory.
+    $stage = Join-Path $dir 'listener_restore_service.next.exe'
+    $backup = Join-Path $dir 'listener_restore_service.previous.exe'
+    $originalHash = (Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash
+    Copy-Item -LiteralPath $worker -Destination $stage
+    Set-ProtectedAcl $stage $false
+    Invoke-Setup @('--upgrade-worker')
+    Assert-Running "- $($ips[1]) 18081 18444"
+    if ((Test-Path $stage) -or (Test-Path $backup)) { throw 'Successful upgrade left staging files' }
+    if ((Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash -ne $originalHash) { throw 'Unexpected binary after same-version upgrade' }
+    # A bad candidate must fail to start and restore the previous working file.
+    [IO.File]::WriteAllText($stage,'invalid executable fixture')
+    Set-ProtectedAcl $stage $false
+    Invoke-Setup @('--upgrade-worker') $false
+    Assert-Running "- $($ips[1]) 18081 18444"
+    if ((Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash -ne $originalHash) { throw 'Rollback did not restore original worker' }
+    if (Test-Path $backup) { throw 'Backup remained after verified rollback' }
+    Assert-Address $ips[1]
     Invoke-Setup @('--remove')
     if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'Service still registered after remove' }
     Write-Host 'Real SCM lifecycle, active-port restart, reauthorization and missing address recovery passed'
