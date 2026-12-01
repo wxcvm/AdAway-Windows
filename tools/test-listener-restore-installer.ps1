@@ -56,6 +56,12 @@ try {
     Write-Host 'Actual Inno installation, protected-path validation, SCM configuration and uninstall passed'
 } finally {
     if (Test-Path $log) { Get-Content -LiteralPath $log -Tail 100 | Write-Host }
+    foreach ($p in @($env:ProgramFiles,$dir,(Join-Path $dir 'listener_restore_setup.exe'),(Join-Path $dir 'listener_restore_service.exe'))) {
+        if (Test-Path -LiteralPath $p) {
+            $acl=Get-Acl -LiteralPath $p
+            Write-Host "Final ACL: $p owner=$($acl.Owner) DACL=$($acl.Sddl)"
+        }
+    }
     $helper = Join-Path $dir 'listener_restore_setup.exe'
     if ((Get-Service $name -ErrorAction SilentlyContinue) -and (Test-Path $helper)) {
         $p = Start-Process -FilePath $helper -ArgumentList '--remove' -Wait -PassThru

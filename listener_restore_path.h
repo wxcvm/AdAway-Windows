@@ -15,7 +15,20 @@ static inline BOOL trusted_sid(PSID sid) {
 
 /* Fail closed on unexpected writable principals or unsupported ACE types.
  * Inherit-only entries do not grant access to this object. */
-static inline DWORD protected_file(wchar_t *path,BOOL directory) {
+/* TrustedInstaller is allowed only on the system-owned Program Files root,
+ * not as an exception to the installed application's strict policy. */
+static inline BOOL lr_trusted_principal(PSID sid,BOOL system_root) {
+    if (trusted_sid(sid)) return TRUE;
+    if (!system_root) return FALSE;
+    PSID ti=NULL;
+    if (!ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",&ti))
+        return FALSE;
+    BOOL equal=EqualSid(sid,ti);
+    LocalFree(ti);
+    return equal;
+}
+
+static inline DWORD lr_check_file(wchar_t *path,BOOL directory,BOOL system_root) {
     DWORD attrs=GetFileAttributesW(path);
     if (attrs==INVALID_FILE_ATTRIBUTES) return GetLastError();
     if ((attrs&FILE_ATTRIBUTE_REPARSE_POINT)
@@ -25,7 +38,7 @@ static inline DWORD protected_file(wchar_t *path,BOOL directory) {
     DWORD error=GetNamedSecurityInfoW(path,SE_FILE_OBJECT,
         OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,NULL,&acl,NULL,&sd);
     if (error) return error;
-    if (!owner || !trusted_sid(owner) || !acl) error=ERROR_ACCESS_DENIED;
+    if (!owner || !lr_trusted_principal(owner,system_root) || !acl) error=ERROR_ACCESS_DENIED;
     for (DWORD i=0;!error && i<acl->AceCount;i++) {
         void *raw=NULL;
         if (!GetAce(acl,i,&raw)) { error=GetLastError(); break; }
@@ -36,10 +49,20 @@ static inline DWORD protected_file(wchar_t *path,BOOL directory) {
         ACCESS_ALLOWED_ACE *ace=(ACCESS_ALLOWED_ACE *)raw;
         DWORD write=GENERIC_ALL|GENERIC_WRITE|DELETE|WRITE_DAC|WRITE_OWNER
             |FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES|FILE_DELETE_CHILD;
-        if ((ace->Mask&write) && !trusted_sid((PSID)&ace->SidStart)) error=ERROR_ACCESS_DENIED;
+        if ((ace->Mask&write) && !lr_trusted_principal((PSID)&ace->SidStart,system_root)) error=ERROR_ACCESS_DENIED;
     }
     LocalFree(sd);
     return error;
+}
+
+static inline DWORD protected_file(wchar_t *path,BOOL directory) {
+    return lr_check_file(path,directory,FALSE);
+}
+
+static inline DWORD lr_install_root(wchar_t root[MAX_PATH]) {
+    if (FAILED(SHGetFolderPathW(NULL,CSIDL_PROGRAM_FILES,NULL,SHGFP_TYPE_CURRENT,root)))
+        return ERROR_PATH_NOT_FOUND;
+    return lr_check_file(root,TRUE,TRUE);
 }
 
 /* Use the machine's known Program Files location, not environment or INI.
@@ -47,17 +70,13 @@ static inline DWORD protected_file(wchar_t *path,BOOL directory) {
 static inline DWORD lr_protected_paths(wchar_t dir[MAX_PATH],wchar_t exe[MAX_PATH],
         wchar_t helper[MAX_PATH]) {
     wchar_t root[MAX_PATH];
-    if (FAILED(SHGetFolderPathW(NULL,CSIDL_PROGRAM_FILES,NULL,SHGFP_TYPE_CURRENT,root)))
-        return ERROR_PATH_NOT_FOUND;
+    DWORD error=lr_install_root(root);
+    if (error) return error;
     if (swprintf(dir,MAX_PATH,L"%ls\\%ls",root,LR_DIRECTORY)<0
             || swprintf(exe,MAX_PATH,L"%ls\\%ls",dir,LR_BINARY)<0
             || swprintf(helper,MAX_PATH,L"%ls\\%ls",dir,LR_SETUP)<0)
         return ERROR_FILENAME_EXCED_RANGE;
-    DWORD attrs=GetFileAttributesW(root);
-    if (attrs==INVALID_FILE_ATTRIBUTES) return GetLastError();
-    if (!(attrs&FILE_ATTRIBUTE_DIRECTORY) || (attrs&FILE_ATTRIBUTE_REPARSE_POINT))
-        return ERROR_ACCESS_DENIED;
-    DWORD error=protected_file(dir,TRUE);
+    error=protected_file(dir,TRUE);
     if (!error) error=protected_file(exe,FALSE);
     if (!error) error=protected_file(helper,FALSE);
     return error;

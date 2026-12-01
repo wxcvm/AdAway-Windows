@@ -26,14 +26,19 @@ RestartApplications=no
 Uninstallable=yes
 
 [Files]
+Source: "listener_restore_install_acl_candidate.exe"; DestName: "listener_restore_install_acl.exe"; Flags: dontcopy
 Source: "listener_restore_service_candidate.exe"; DestDir: "{app}"; DestName: "listener_restore_service.exe"; Flags: ignoreversion
 Source: "listener_restore_setup_candidate.exe"; DestDir: "{app}"; DestName: "listener_restore_setup.exe"; Flags: ignoreversion
+
+[UninstallDelete]
+Type: dirifempty; Name: "{app}"
 
 [Code]
 const
   ServiceKey = 'SYSTEM\CurrentControlSet\Services\ADBlockListenerRestore';
 var
   ImportPage, PairPage: TInputQueryWizardPage;
+  ServiceInstallExitCode: Integer;
 
 function GetFileAttributesW(lpFileName: String): LongWord;
   external 'GetFileAttributesW@kernel32.dll stdcall';
@@ -218,24 +223,72 @@ begin
     Result := '监听配置未通过校验。';
 end;
 
+function Bootstrap(const Args: String): Integer;
+var
+  RC: Integer;
+begin
+  if not Exec(ExpandConstant('{tmp}\listener_restore_install_acl.exe'), Args,
+    ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, RC) then
+  begin
+    if RC = 0 then RC := 1;
+    Result := RC;
+  end
+  else
+    Result := RC;
+  Log('Listener installer ACL ' + Args + ' result: ' + IntToStr(Result));
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Args: String;
   ResultCode: Integer;
 begin
-  if CurStep = ssPostInstall then
+  if CurStep = ssInstall then
   begin
-    { Tokens have been checked above; the native helper validates the full
-      IP semantics and protects the installed file/registry ACLs. }
-    Args := '--install ' + PairPage.Values[0] + ' ' + PairPage.Values[1] +
-      ' ' + PairPage.Values[2] + ' ' + PairPage.Values[3];
-    if not Exec(ExpandConstant('{app}\listener_restore_setup.exe'), Args,
-      ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-      RaiseException('无法启动服务安装工具：' + IntToStr(ResultCode));
+    ServiceInstallExitCode := 20;
+    { Native CreateDirectory uses an explicit protected descriptor and fails
+      if anything already exists at the fixed destination. }
+    ExtractTemporaryFile('listener_restore_install_acl.exe');
+    ResultCode := Bootstrap('--prepare-directory');
     if ResultCode <> 0 then
-      RaiseException('服务安装未成功：' + IntToStr(ResultCode) +
-        '。请检查服务状态和残留目录，不要将失败视为已启用。');
+    begin
+      SuppressibleMsgBox('无法建立受保护服务目录：' + IntToStr(ResultCode), mbError, MB_OK, IDOK);
+      Abort;
+    end;
+  end
+  else if CurStep = ssPostInstall then
+  begin
+    ResultCode := Bootstrap('--seal-files');
+    if ResultCode = 0 then
+    begin
+      Args := '--install ' + PairPage.Values[0] + ' ' + PairPage.Values[1] +
+        ' ' + PairPage.Values[2] + ' ' + PairPage.Values[3];
+      if not Exec(ExpandConstant('{app}\listener_restore_setup.exe'), Args,
+        ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      begin
+        if ResultCode = 0 then ResultCode := 1;
+      end;
+    end;
+    if ResultCode = 0 then
+      ServiceInstallExitCode := 0
+    else
+    begin
+      Log('Listener service NOT installed successfully: ' + IntToStr(ResultCode));
+      SuppressibleMsgBox('服务安装未成功：' + IntToStr(ResultCode) +
+        '。恢复服务未确认启用。请卸载本候选组件或检查残留服务。', mbError, MB_OK, IDOK);
+    end;
   end;
+end;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  Result := ServiceInstallExitCode;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and (ServiceInstallExitCode <> 0) then
+    WizardForm.FinishedLabel.Caption := '监听恢复服务安装未成功。请检查日志或卸载残留组件。';
 end;
 
 function InitializeUninstall(): Boolean;
@@ -245,6 +298,13 @@ begin
   Result := False;
   if CompareText(ExpandConstant('{app}'), FixedDir()) <> 0 then
     Exit;
+  { On an unsuccessful fresh install, no registered service needs removal.
+    If a service key remains, use the protected native lifecycle check. }
+  if not RegKeyExists(HKLM64, ServiceKey) then
+  begin
+    Result := True;
+    Exit;
+  end;
   if not Exec(ExpandConstant('{app}\listener_restore_setup.exe'), '--remove',
     ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
