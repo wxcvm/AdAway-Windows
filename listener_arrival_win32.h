@@ -28,6 +28,9 @@ enum arrival_tls_state { ARRIVAL_TLS_UNAVAILABLE, ARRIVAL_TLS_RECEIPT, ARRIVAL_T
 struct arrival_tls_result { enum arrival_tls_state state; long verify_error; char protocol[32]; };
 struct arrival_tls_result arrival_tls(const char *ip,int port,const char *host);
 struct arrival_tls_result arrival_tls_cancel(const char *ip,int port,const char *host,const struct arrival_cancel *cancel);
+#ifdef ADBLOCK_TEST_EXPLICIT_CA
+struct arrival_tls_result arrival_tls_fixture_ca(const char *ip,int port,const char *host,const char *ca);
+#endif
 void arrival_report(const struct arrival_config *config,const char *adblock,const char *hosts,wchar_t *out,size_t cap);
 /* False means cancelled; completed diagnostics may still report failed probes. */
 bool arrival_report_cancel(const struct arrival_config *config,const char *adblock,const char *hosts,wchar_t *out,size_t cap,const struct arrival_cancel *cancel);

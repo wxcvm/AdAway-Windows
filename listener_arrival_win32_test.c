@@ -28,6 +28,13 @@ int main(int argc,char **argv) {
     assert(wcsstr(scope_report,L"HTTPS/28443 回执不证明默认 HTTPS/443 可达"));
     scope.http=80; scope.https=443; arrival_report(&scope,"","",scope_report,6144);
     assert(!wcsstr(scope_report,L"回执不证明默认"));
+#ifdef ADBLOCK_TEST_EXPLICIT_CA
+    if (argc==6 && !strcmp(argv[1],"--tls-fixture-ca")) {
+        struct arrival_tls_result result=arrival_tls_fixture_ca(argv[2],atoi(argv[3]),argv[4],argv[5]);
+        printf("fixture_tls_state=%d protocol=%s verify=%ld\n",result.state,result.protocol,result.verify_error);
+        WSACleanup(); return result.state==ARRIVAL_TLS_RECEIPT ? 0 : 20+(int)result.state;
+    }
+#endif
     if (argc==5 && !strcmp(argv[1],"--tls")) {
         struct arrival_tls_result result=arrival_tls(argv[2],atoi(argv[3]),argv[4]);
         printf("tls_state=%d protocol=%s verify=%ld\n",result.state,result.protocol,result.verify_error);

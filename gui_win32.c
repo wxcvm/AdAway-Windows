@@ -54,6 +54,8 @@
 #include "subscription_display_win32.h"
 #include "listener_conflict_win32.h"
 #include "managed_listener_address_win32.h"
+#include "listener_restore_wait.h"
+#include "listener_restore_path.h"
 #include "listener_arrival_dialog_win32.h"
 #include "control_http_result.h"
 #include "dashboard_response.h"
@@ -1207,6 +1209,7 @@ static void *stats_poll_thread(void *arg) {
 static bool s_address_busy;
 #define IDC_IPV4_LABEL 1203
 #define IDC_IPV6_LABEL 1204
+#define IDC_RESTORE_STATUS 1314
 #define IDC_PREVIEWUPD 1300
 #define IDC_PORTABLEUPD 1134 /* 用便携包更新（zip 就地替换） */
 #define IDC_AUTOUPD 1302
@@ -2789,7 +2792,8 @@ static const struct ctl_desc g_clayout[] = {
     { IDC_CREATE_IPV6,618,140,110,26,L"BUTTON",L"创建 IPv6…",BS_PUSHBUTTON },
     { IDC_REMOVE_IPV6,738,140,110,26,L"BUTTON",L"移除托管…",BS_PUSHBUTTON },
     { IDC_BIND_CHK,860,140,130,26,L"BUTTON",L"所有网卡",BS_PUSHBUTTON },
-    { IDC_AUTO_CREATE,218,176,410,24,L"BUTTON",L"随服务器启动创建缺失地址（需管理员授权）",BS_AUTOCHECKBOX },
+    { IDC_AUTO_CREATE,218,176,275,24,L"BUTTON",L"启动时恢复缺失地址",BS_AUTOCHECKBOX },
+    { IDC_RESTORE_STATUS,500,174,130,28,L"BUTTON",L"开机恢复服务…",BS_PUSHBUTTON },
     { IDC_CHECK_LISTEN,738,70,110,26,L"BUTTON",L"检测冲突",BS_PUSHBUTTON },
     { IDC_LOOP_PAIR,860,70,130,26,L"BUTTON",L"仅本机（推荐）",BS_PUSHBUTTON },
     { IDC_LISTEN_STATUS,218,208,772,40,L"EDIT",L"",ES_MULTILINE|ES_READONLY|WS_VSCROLL },
@@ -3722,6 +3726,76 @@ static bool listener_read(HWND hwnd, char ip[64], char ip6[64], int *http, int *
     return *http && *https && *http!=*https && *http!=g_stats_port && *https!=g_stats_port;
 }
 
+/* Copy only validated address/port text, never a command or executable path.
+ * The privileged installer requires a separate, visible confirmation. */
+static bool restore_copy_tuple(HWND hwnd,const wchar_t *tuple) {
+    size_t bytes=(wcslen(tuple)+1)*sizeof(wchar_t);
+    HGLOBAL mem=GlobalAlloc(GMEM_MOVEABLE,bytes);
+    if (!mem) return false;
+    void *p=GlobalLock(mem);
+    if (!p) { GlobalFree(mem); return false; }
+    memcpy(p,tuple,bytes);
+    GlobalUnlock(mem);
+    if (!OpenClipboard(hwnd)) { GlobalFree(mem); return false; }
+    bool ok=EmptyClipboard() && SetClipboardData(CF_UNICODETEXT,mem)!=NULL;
+    CloseClipboard();
+    if (!ok) GlobalFree(mem);
+    return ok;
+}
+
+static void restore_authorize(HWND hwnd,const struct lr_config *config);
+
+/* Inspect the exact tuple from the settings controls. No privileged action is
+ * taken from a status check and the user-writable configuration is not trusted
+ * as authorization. The candidate installer is not yet distributed. */
+static void restore_service_dialog(HWND hwnd) {
+    char ip[64],ip6[64]; int http,https; bool all;
+    if (!listener_read(hwnd,ip,ip6,&http,&https,&all)) {
+        MessageBoxW(hwnd,L"请先填写有效的 IPv4 / IPv6 和端口。",L"开机恢复服务",MB_OK|MB_ICONWARNING);
+        return;
+    }
+    wchar_t raw[LR_CONFIG_CAPACITY];
+    if (swprintf(raw,LR_CONFIG_CAPACITY,L"%hs %hs %d %d",*ip ? ip : "-",*ip6 ? ip6 : "-",http,https)<0)
+        return;
+    struct lr_config requested={0},authorized={0};
+    SERVICE_STATUS_PROCESS state={0};
+    DWORD input=lr_parse(raw,&requested),error=lr_snapshot(&authorized,&state);
+    const wchar_t *summary=L"服务配置或状态读取失败。";
+    if (input) summary=L"当前地址不适合托管恢复（例如所有网卡或公网 IP）。";
+    else if (error==ERROR_SERVICE_DOES_NOT_EXIST)
+        summary=L"未安装独立恢复服务；旧模式可能在开机时请求管理员权限。";
+    else if (!error && !lr_matches(&authorized,&requested.pair,http,https))
+        summary=L"服务授权与当前设置不一致，需要管理员重新授权；不能视为已启用。";
+    else if (!error && state.dwCurrentState==SERVICE_RUNNING)
+        summary=L"服务正在运行，授权与当前设置一致。请仍检测实际监听与 AdGuard 请求。";
+    else if (!error && state.dwCurrentState==SERVICE_START_PENDING)
+        summary=L"服务正在启动，尚未确认就绪。";
+    else if (!error) summary=L"服务已注册但未运行；请检查 Windows 服务状态。";
+    bool enabled=SendDlgItemMessageW(hwnd,IDC_AUTO_CREATE,BM_GETCHECK,0,0)==BST_CHECKED;
+    bool needs_authorization=!input && !error && enabled &&
+        (!lr_matches(&authorized,&requested.pair,http,https) || state.dwCurrentState==SERVICE_STOPPED);
+    wchar_t message[1000];
+    swprintf(message,1000,
+        L"%ls\r\n\r\n当前设置：\r\nIPv4：%hs\r\nIPv6：%hs\r\nHTTP：%d / HTTPS：%d\r\n"
+        L"自动恢复选项：%ls\r\nSCM 状态：%lu；查询错误：%lu；服务错误：%lu/%lu\r\n\r\n"
+        L"首次安装仍使用独立服务安装器。%ls",
+        summary,*ip ? ip : "-",*ip6 ? ip6 : "-",http,https,enabled ? L"开启" : L"关闭",
+        (unsigned long)state.dwCurrentState,(unsigned long)error,
+        (unsigned long)state.dwWin32ExitCode,(unsigned long)state.dwServiceSpecificExitCode,
+        input ? L"" : needs_authorization
+            ? L"\r\n\r\n是否为已安装服务重新授权或修复？需要管理员确认。"
+            : L"\r\n\r\n是否复制当前授权配置？可粘贴到独立安装器并核对，不会自动安装或修改配置。");
+    int action=MessageBoxW(hwnd,message,L"开机恢复服务",
+        input ? MB_OK|MB_ICONINFORMATION : MB_YESNO|MB_DEFBUTTON2|MB_ICONINFORMATION);
+    if (needs_authorization && action==IDYES) {
+        restore_authorize(hwnd,&requested);
+    } else if (!input && action==IDYES) {
+        bool ok=lr_format(&requested,raw)==NO_ERROR && restore_copy_tuple(hwnd,raw);
+        MessageBoxW(hwnd,ok ? L"已复制地址和端口；请在管理员安装器中粘贴并核对。"
+            : L"未能复制配置，请重试。",L"开机恢复服务",MB_OK|(ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+    }
+}
+
 static const wchar_t *listener_description(int status) {
     switch (status) {
         case 0: return L"可绑定";
@@ -3741,6 +3815,15 @@ static bool listener_validate(HWND hwnd, bool explicit_check) {
         return false;
     }
     bool automatic=SendDlgItemMessageW(hwnd,IDC_AUTO_CREATE,BM_GETCHECK,0,0)==BST_CHECKED;
+    struct lr_config authorized={0}; SERVICE_STATUS_PROCESS restore_state={0};
+    DWORD restore_error=automatic ? lr_snapshot(&authorized,&restore_state) : ERROR_SERVICE_DOES_NOT_EXIST;
+    lp_pair requested={0};
+    snprintf(requested.ipv4,sizeof(requested.ipv4),"%s",ip);
+    snprintf(requested.ipv6,sizeof(requested.ipv6),"%s",ip6);
+    bool service_match=!restore_error && lr_matches(&authorized,&requested,http,https);
+    const wchar_t *restore_hint=service_match ? L"由已授权恢复服务处理；需核对实际监听。"
+        : restore_error==ERROR_SERVICE_DOES_NOT_EXIST ? L"旧模式启动时请求授权创建。"
+        : L"恢复服务配置或状态异常；不会自动提权。";
     wchar_t report[800]=L""; bool valid=true;
     const char *targets[2]={ip,ip6};
     for (int i=0;i<2;i++) {
@@ -3751,7 +3834,7 @@ static bool listener_validate(HWND hwnd, bool explicit_check) {
         bool missing=automatic && ma_address(targets[i],&address) && h==2 && s==2;
         swprintf(report+used,800-used,L"IPv%d %hs：HTTP %ls / PID%lu；HTTPS %ls / PID%lu。%ls%ls",
             i ? 6 : 4,targets[i],listener_description(h),(unsigned long)hp,listener_description(s),(unsigned long)sp,
-            missing ? L"启动时请求授权创建。" : L"",i ? L"" : L"\r\n");
+            missing ? restore_hint : L"",i ? L"" : L"\r\n");
         valid &= missing || ((h==0 || h==6) && (s==0 || s==6));
     }
     SetDlgItemTextW(hwnd,IDC_LISTEN_STATUS,report);
@@ -3759,12 +3842,69 @@ static bool listener_validate(HWND hwnd, bool explicit_check) {
     return valid;
 }
 
-struct address_job { HWND hwnd; char ip[64]; int http,https; bool remove; DWORD result; };
+struct address_job { HWND hwnd; char ip[64]; int http,https; bool remove,restore; DWORD result; struct lr_config requested; };
 
 static void address_controls(HWND hwnd,bool busy) {
     const int ids[]={IDC_BIND_IP,IDC_BIND_IPV6,IDC_AUTO_CREATE,IDC_LOOP_PAIR,IDC_CREATE_IPV6,IDC_REMOVE_IPV6,IDC_BIND_CHK,IDC_HTTP_EDIT,IDC_HTTPS_EDIT,IDC_CREATE_ADDRESS,
-        IDC_REMOVE_ADDRESS,IDC_SAVE,IDC_RESTART,IDC_CHECK_LISTEN,IDC_FIXPORT};
+        IDC_REMOVE_ADDRESS,IDC_SAVE,IDC_RESTART,IDC_CHECK_LISTEN,IDC_FIXPORT,IDC_RESTORE_STATUS};
     for (size_t i=0;i<sizeof(ids)/sizeof(ids[0]);i++) EnableWindow(GetDlgItem(hwnd,ids[i]),!busy);
+}
+
+static DWORD WINAPI restore_authorize_worker(void *opaque) {
+    struct address_job *job=(struct address_job *)opaque;
+    wchar_t dir[MAX_PATH],exe[MAX_PATH],helper[MAX_PATH],system[MAX_PATH],raw[LR_CONFIG_CAPACITY],args[256];
+    WSADATA data;
+    job->result=(DWORD)WSAStartup(MAKEWORD(2,2),&data);
+    if (!job->result) {
+        job->result=lr_protected_paths(dir,exe,helper);
+        if (!job->result) job->result=lr_format(&job->requested,raw);
+        if (!job->result) {
+            UINT n=GetSystemDirectoryW(system,MAX_PATH);
+            if (!n || n>=MAX_PATH || swprintf(args,256,L"--authorize %ls",raw)<0)
+                job->result=ERROR_INVALID_DATA;
+        }
+        if (!job->result) {
+            SHELLEXECUTEINFOW request={0};
+            request.cbSize=sizeof(request);
+            request.fMask=SEE_MASK_NOCLOSEPROCESS|SEE_MASK_NOASYNC|SEE_MASK_FLAG_NO_UI;
+            request.lpVerb=L"runas"; request.lpFile=helper; request.lpParameters=args;
+            request.lpDirectory=system; request.nShow=SW_HIDE;
+            if (!ShellExecuteExW(&request)) job->result=GetLastError();
+            else if (!request.hProcess) job->result=ERROR_INVALID_HANDLE;
+            else {
+                /* Wait for the explicit operation to finish; never tell the UI
+                 * it failed while the elevated helper is still changing state. */
+                if (WaitForSingleObject(request.hProcess,INFINITE)!=WAIT_OBJECT_0
+                        || !GetExitCodeProcess(request.hProcess,&job->result)) job->result=GetLastError();
+                CloseHandle(request.hProcess);
+            }
+        }
+        if (!job->result) {
+            struct lr_config verified={0}; SERVICE_STATUS_PROCESS state={0};
+            job->result=lr_snapshot(&verified,&state);
+            if (!job->result && (!lr_matches(&verified,&job->requested.pair,
+                    job->requested.http,job->requested.https) || state.dwCurrentState!=SERVICE_RUNNING))
+                job->result=ERROR_INVALID_STATE;
+        }
+        WSACleanup();
+    }
+    if (!PostMessageW(job->hwnd,WM_APP_ADDRESS_DONE,0,(LPARAM)job)) free(job);
+    return 0;
+}
+
+static void restore_authorize(HWND hwnd,const struct lr_config *config) {
+    if (s_address_busy) return;
+    struct address_job *job=(struct address_job *)calloc(1,sizeof(*job));
+    if (!job) return;
+    job->hwnd=hwnd; job->restore=true; job->requested=*config;
+    s_address_busy=true; address_controls(hwnd,true); KillTimer(hwnd,3);
+    SetDlgItemTextW(hwnd,IDC_LISTEN_STATUS,L"正在等待管理员确认服务授权…");
+    HANDLE thread=CreateThread(NULL,0,restore_authorize_worker,job,0,NULL);
+    if (thread) CloseHandle(thread);
+    else {
+        free(job); s_address_busy=false; address_controls(hwnd,false);
+        SetDlgItemTextW(hwnd,IDC_LISTEN_STATUS,L"无法启动授权任务，未修改配置。");
+    }
 }
 
 static DWORD WINAPI address_worker(void *opaque) {
@@ -5129,6 +5269,8 @@ static LRESULT CALLBACK gui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             swprintf(g_status, 4096, L"CA 轮换：%ls；成功后请信任当前 CA 并重启服务。", st);
             cert_refresh(true);
             InvalidateRect(hwnd, NULL, FALSE);
+        } else if (id == IDC_RESTORE_STATUS) {
+            if (!s_address_busy) restore_service_dialog(hwnd);
         } else if (id == IDC_CHECK_LISTEN) {
             listener_validate(hwnd, true);
         } else if (id==IDC_CREATE_ADDRESS || id==IDC_REMOVE_ADDRESS || id==IDC_CREATE_IPV6 || id==IDC_REMOVE_IPV6) {
@@ -5506,6 +5648,14 @@ static LRESULT CALLBACK gui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         struct address_job *job=(struct address_job *)lp;
         s_address_busy=false; address_controls(hwnd,false);
         if (!job) return 0;
+        if (job->restore) {
+            wchar_t result[600];
+            if (!job->result) swprintf(result,600,L"服务授权与当前编辑配置一致，且服务正在运行。请检测端口并保存设置；未自动修改普通程序配置。");
+            else if (job->result==ERROR_CANCELLED) swprintf(result,600,L"已取消授权，未确认任何服务变更。");
+            else swprintf(result,600,L"服务授权未确认（错误 %lu）。请重新检查服务状态；普通程序设置未自动保存。",(unsigned long)job->result);
+            SetDlgItemTextW(hwnd,IDC_LISTEN_STATUS,result); free(job);
+            InvalidateRect(hwnd,NULL,FALSE); return 0;
+        }
         wchar_t message[600];
         if (job->result==NO_ERROR) swprintf(message,600,job->remove
             ? L"已移除托管地址 %hs；系统和其他软件的地址未改变。"
