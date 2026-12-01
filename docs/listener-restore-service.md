@@ -65,3 +65,7 @@
 ## 第十三阶段：修复安装包实装失败
 
 46552497502 中候选 Inno 成功复制文件但服务工具退出 5（拒绝访问）；具体拒绝的 ACL 尚未直接定位，不能将编译通过视为部署成功。手工设定保护 ACL 的 SCM 测试通过。Inno ssPostInstall 抛异常后仍进入成功流程。新增仅从可信管理员安装包提取的 ACL bootstrap：固定 Program Files 根目录验证（仅根目录允许 TrustedInstaller），独占创建新目录、明确 SYSTEM/Administrators 所有权与访问控制，安装后固定文件 ACL 密封；禁止接管既有目录。随后才执行已安装的 helper。注册或密封失败设置非零自定义退出码并明确显示失败，日志增加 ACL 诊断。未放松服务目录或二进制权限检查。前一轮普通用户/HTTPS 测试一并推进 PR。仍需真实 CI 复验、安装中断与父链安全检查、整机重启；不发布候选包。
+
+## 第十四阶段：实装成功、HTTPS 客户端差异与真机验收
+
+46553881477 日志确认目录准备/ACL 密封返回 0，Inno 安装完成，SCM 自动运行、授权与地址一致，标准用户权限负向检查及真实 HTTP 请求通过。后续 Windows 自带 Schannel curl 返回 60 / revocation status unknown；未到正常 Inno 卸载验收。改为使用已固定版本的 OpenSSL 原生回执客户端，独立测试构建的显式 fixture CA 参数保持证书链、主机名、TLS 及新鲜 nonce 检查，增加错误证书身份拒绝验证；不改产品 TLS、Windows 信任库或系统撤销策略。此模式只是本地 CA 离线链/名称验证，不证明 Schannel 客户端策略通过。新增 Windows 11 两次实际重启的只读证据采集及验收文档，不能检测 UAC 安全桌面或代替 AdGuard 实机请求。新改动尚待 CI，未发布。

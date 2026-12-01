@@ -79,7 +79,11 @@ static DWORD at_windows_policy(SSL *tls,const char *host) {
     CertCloseStore(extra,0); CertFreeCertificateContext(certificate); return error;
 }
 
-struct arrival_tls_result arrival_tls_cancel(const char *ip,int port,const char *host,const struct arrival_cancel *cancel) {
+static struct arrival_tls_result at_probe(const char *ip,int port,const char *host,const struct arrival_cancel *cancel
+#ifdef ADBLOCK_TEST_EXPLICIT_CA
+        ,const char *fixture_ca
+#endif
+        ) {
     struct arrival_tls_result result={0};
     if (arrival_cancel_requested(cancel)) { result.state=ARRIVAL_TLS_CANCELLED; return result; }
     char normalized[64]; int family=la_normalize(ip,normalized);
@@ -88,7 +92,15 @@ struct arrival_tls_result arrival_tls_cancel(const char *ip,int port,const char 
     if (!host_ip && strcmp(host,"localhost") && !arrival_domain_valid(host)) return result;
     SOCKET client=INVALID_SOCKET; SSL_CTX *context=NULL; SSL *tls=NULL;
     context=SSL_CTX_new(TLS_client_method()); if (!context) goto done;
-    if (!SSL_CTX_set_min_proto_version(context,TLS1_2_VERSION) || !at_roots(context,cancel)) goto done;
+    if (!SSL_CTX_set_min_proto_version(context,TLS1_2_VERSION)) goto done;
+#ifdef ADBLOCK_TEST_EXPLICIT_CA
+    /* Only the separately compiled test executable supports an explicit
+     * offline fixture trust anchor. No changes to Windows ROOT. */
+    if (fixture_ca) {
+        if (SSL_CTX_load_verify_locations(context,fixture_ca,NULL)!=1) goto done;
+    } else
+#endif
+    if (!at_roots(context,cancel)) goto done;
     SSL_CTX_set_verify(context,SSL_VERIFY_PEER,NULL);
     tls=SSL_new(context); if (!tls) goto done;
     if (host_ip) { if (!X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(tls),literal)) goto done; }
@@ -115,6 +127,9 @@ struct arrival_tls_result arrival_tls_cancel(const char *ip,int port,const char 
     }
     snprintf(result.protocol,sizeof(result.protocol),"%s",SSL_get_version(tls));
     if (arrival_cancel_requested(cancel)) goto done;
+#ifdef ADBLOCK_TEST_EXPLICIT_CA
+    if (!fixture_ca)
+#endif
     result.verify_error=(long)at_windows_policy(tls,host);
     if (arrival_cancel_requested(cancel) || GetTickCount64()>=deadline) goto done;
     if (result.verify_error) { result.state=ARRIVAL_TLS_CERTIFICATE_REJECTED; goto done; }
@@ -144,6 +159,23 @@ done:
     if (arrival_cancel_requested(cancel)) result.state=ARRIVAL_TLS_CANCELLED;
     return result;
 }
+
+struct arrival_tls_result arrival_tls_cancel(const char *ip,int port,const char *host,const struct arrival_cancel *cancel) {
+    return at_probe(ip,port,host,cancel
+#ifdef ADBLOCK_TEST_EXPLICIT_CA
+        ,NULL
+#endif
+    );
+}
+
+#ifdef ADBLOCK_TEST_EXPLICIT_CA
+/* Offline OpenSSL chain/name and fresh receipt check against the explicit
+ * fixture CA. Not a Windows revocation-policy or OS trust-store test. */
+struct arrival_tls_result arrival_tls_fixture_ca(const char *ip,int port,const char *host,const char *ca) {
+    if (!ca || !*ca) { struct arrival_tls_result result={0}; return result; }
+    return at_probe(ip,port,host,NULL,ca);
+}
+#endif
 
 struct arrival_tls_result arrival_tls(const char *ip,int port,const char *host) {
     return arrival_tls_cancel(ip,port,host,NULL);
