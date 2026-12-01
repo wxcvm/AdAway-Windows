@@ -44,6 +44,7 @@ try {
     $rc = Invoke-Package $installer @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=$log")
     if ($rc -ne 0) { throw "Fixture installer failed: $rc" }
     Assert-Installed
+    & "$PSScriptRoot/test-listener-restore-standard-user.ps1" -Ip $ip
     $uninstaller = @(Get-ChildItem -LiteralPath $dir -Filter 'unins*.exe' -File)
     if ($uninstaller.Count -ne 1) { throw 'Missing or ambiguous uninstaller' }
     $rc = Invoke-Package $uninstaller[0].FullName @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART')

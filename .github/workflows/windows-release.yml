@@ -163,6 +163,7 @@ jobs:
           ./listener_restore_wait_test.exe
           gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -static -fstack-protector-strong -Wl,--dynamicbase,--nxcompat,--high-entropy-va listener_restore_service_win32.c -lws2_32 -liphlpapi -ladvapi32 -lshell32 -o listener_restore_service_candidate.exe
           gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -static -municode -fstack-protector-strong -Wl,--dynamicbase,--nxcompat,--high-entropy-va listener_restore_setup_win32.c -lws2_32 -liphlpapi -ladvapi32 -lshell32 -luser32 -o listener_restore_setup_candidate.exe
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic -static listener_restore_unprivileged_test.c -lws2_32 -liphlpapi -ladvapi32 -lshell32 -o listener_restore_unprivileged_test.exe
           gcc -std=c11 -Wall -Wextra -Werror -pedantic shared-contract/traffic_core_contract_test.c -o core_contract_test.exe
           ./core_contract_test.exe shared-contract/traffic_core_vectors.txt
           gcc -std=c11 -Wall -Wextra -Werror -pedantic shared-contract/rule_norm_test.c -o rule_norm_test.exe
