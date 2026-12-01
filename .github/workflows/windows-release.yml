@@ -1259,6 +1259,19 @@ jobs:
             throw 'listener restore candidate installer missing'
           }
 
+      - name: Test actual listener restore installer and uninstall on hosted Windows
+        if: runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          $compiler = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          & $compiler /DListenerRestoreCIFixture=1 installer-listener-restore.iss
+          if ($LASTEXITCODE -ne 0) { throw 'listener restore CI fixture build failed' }
+          try {
+            ./tools/test-listener-restore-installer.ps1
+          } finally {
+            Remove-Item 'dist-service-candidate/adblock-listener-restore-ci-fixture.exe' -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Test production identity in-place upgrade and preserved data
         shell: pwsh
         run: ./tools/test-inplace-install.ps1

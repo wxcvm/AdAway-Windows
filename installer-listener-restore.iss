@@ -13,7 +13,11 @@ PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=dist-service-candidate
+#ifdef ListenerRestoreCIFixture
+OutputBaseFilename=adblock-listener-restore-ci-fixture
+#else
 OutputBaseFilename=adblock-listener-restore-candidate
+#endif
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -31,17 +35,39 @@ const
 var
   ImportPage, PairPage: TInputQueryWizardPage;
 
+function GetFileAttributesW(lpFileName: String): LongWord;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
 function FixedDir(): String;
 begin
   Result := ExpandConstant('{autopf}\ADBlockListenerRestore');
 end;
 
+function SafeFreshDestination(): Boolean;
+var
+  Attr: LongWord;
+begin
+  Attr := GetFileAttributesW(ExpandConstant('{autopf}'));
+  Result := (Attr <> $FFFFFFFF) and ((Attr and $10) <> 0) and
+    ((Attr and $400) = 0) and
+    (GetFileAttributesW(FixedDir()) = $FFFFFFFF) and
+    not DirExists(FixedDir()) and not FileExists(FixedDir()) and
+    not RegKeyExists(HKLM64, ServiceKey);
+end;
+
 function InitializeSetup(): Boolean;
 begin
   Result := False;
+#ifdef ListenerRestoreCIFixture
+  { A separate compile-time fixture, never a production installer option. }
+  if (GetEnv('GITHUB_ACTIONS') <> 'true') or
+     (GetEnv('RUNNER_ENVIRONMENT') <> 'github-hosted') then
+    Exit;
+#else
   if WizardSilent then
     Exit;
-  if DirExists(FixedDir()) or RegKeyExists(HKLM64, ServiceKey) then
+#endif
+  if not SafeFreshDestination() then
   begin
     MsgBox('已存在服务或安装目录。测试版不支持覆盖安装，请先正常卸载并确认旧服务已停止。', mbError, MB_OK);
     Exit;
@@ -57,7 +83,7 @@ begin
   ImportPage.Add('IPv4 IPv6 HTTP HTTPS：', False);
   PairPage := CreateInputQueryPage(ImportPage.ID, '授权监听地址',
     '只恢复明确填写的本地监听地址和端口。',
-    '请先退出正在占用这些端口的 ADBlock。地址不启用时填写 -。请核对导入内容，确认后才授权。');
+    '地址不启用时填写 -。请核对导入内容，确认后才授权。服务不占用 HTTP/HTTPS 端口。');
   PairPage.Add('IPv4：', False);
   PairPage.Add('IPv6：', False);
   PairPage.Add('HTTP 端口：', False);
@@ -66,6 +92,11 @@ begin
   PairPage.Values[1] := '-';
   PairPage.Values[2] := '80';
   PairPage.Values[3] := '443';
+#ifdef ListenerRestoreCIFixture
+  PairPage.Values[1] := 'fd42:96:abdc::79';
+  PairPage.Values[2] := '18089';
+  PairPage.Values[3] := '18449';
+#endif
 end;
 
 function LiteralToken(const Value: String; V6: Boolean): Boolean;
@@ -181,7 +212,7 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if (CompareText(WizardDirValue, FixedDir()) <> 0) or
-    DirExists(FixedDir()) or RegKeyExists(HKLM64, ServiceKey) then
+    not SafeFreshDestination() then
     Result := '拒绝非固定目录或覆盖已有服务。'
   else if not ValidPair() then
     Result := '监听配置未通过校验。';
