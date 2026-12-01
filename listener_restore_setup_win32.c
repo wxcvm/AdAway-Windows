@@ -150,7 +150,10 @@ static DWORD reconfigure_service(const wchar_t *exe,const wchar_t *raw) {
     if (service) {
         DWORD old_type=0; struct lr_config previous; wchar_t old_raw[LR_CONFIG_CAPACITY];
         error=verify_service(service,exe,&old_type);
-        if (!error && old_type!=SERVICE_AUTO_START) error=ERROR_INVALID_STATE;
+        /* Demand-start can be left by an interrupted authorization. Only
+         * explicit administrator reauthorization may promote it again. */
+        if (!error && old_type!=SERVICE_AUTO_START && old_type!=SERVICE_DEMAND_START)
+            error=ERROR_INVALID_STATE;
         WSADATA data;
         if (!error) {
             error=(DWORD)WSAStartup(MAKEWORD(2,2),&data);
@@ -162,7 +165,7 @@ static DWORD reconfigure_service(const wchar_t *exe,const wchar_t *raw) {
         }
         /* An unchanged tuple is not proof of a healthy service. Explicit
          * reauthorization doubles as a repair of a stopped worker. */
-        if (!error && !wcscmp(old_raw,raw)) {
+        if (!error && old_type==SERVICE_AUTO_START && !wcscmp(old_raw,raw)) {
             SERVICE_STATUS_PROCESS status={0}; DWORD bytes=0;
             if (!QueryServiceStatusEx(service,SC_STATUS_PROCESS_INFO,(BYTE *)&status,sizeof(status),&bytes))
                 error=GetLastError();
@@ -178,11 +181,13 @@ static DWORD reconfigure_service(const wchar_t *exe,const wchar_t *raw) {
                 error=stop_service(service);
                 if (!error) error=config_replace(raw);
                 if (!error) error=start_checked(service);
-                if (!error) error=set_start_type(service,old_type);
+                if (!error) error=set_start_type(service,SERVICE_AUTO_START);
                 if (error) {
                     DWORD rollback=stop_service(service);
                     if (!rollback) rollback=config_replace(old_raw);
                     if (!rollback) rollback=start_checked(service);
+                    /* Do not promote the previous tuple when the original
+                     * operation was itself interrupted and not verified. */
                     if (!rollback) rollback=set_start_type(service,old_type);
                     if (rollback) error=MA_CLEANUP_FAILED;
                 }
@@ -348,7 +353,18 @@ int wmain(int argc,wchar_t **argv) {
         HANDLE lock=lifecycle_lock(dir);
         if (lock==INVALID_HANDLE_VALUE) error=GetLastError();
         else {
-            error=install ? install_service(exe,raw)
+            /* An interrupted binary replacement must be recovered before
+             * authorizing a tuple or promoting that worker to automatic. */
+            if (reconfigure) {
+                wchar_t stage[MAX_PATH],backup[MAX_PATH];
+                error=maintenance_paths(dir,stage,backup);
+                if (!error) {
+                    DWORD attrs=GetFileAttributesW(backup);
+                    if (attrs!=INVALID_FILE_ATTRIBUTES) error=ERROR_INVALID_STATE;
+                    else if (GetLastError()!=ERROR_FILE_NOT_FOUND) error=ERROR_ACCESS_DENIED;
+                }
+            }
+            if (!error) error=install ? install_service(exe,raw)
                 : reconfigure ? reconfigure_service(exe,raw)
                 : (upgrade || recover) ? maintain_worker(dir,exe,recover)
                 : remove_service(exe);

@@ -80,6 +80,13 @@ try {
     Invoke-Setup @('--reconfigure','-',$ips[1],'18081','18444')
     Assert-Address $ips[1]
     Assert-Running "- $($ips[1]) 18081 18444"
+    # Simulate interruption after switching SCM to demand-start, then
+    # explicitly authorize the same validated tuple to repair boot mode.
+    Set-Service -Name $name -StartupType Manual
+    Stop-Service -Name $name
+    Invoke-Setup @('--reconfigure','-',$ips[1],'18081','18444')
+    Assert-Running "- $($ips[1]) 18081 18444"
+    Assert-Address $ips[1]
     # Candidate maintenance is manual and confined to the protected directory.
     $stage = Join-Path $dir 'listener_restore_service.next.exe'
     $backup = Join-Path $dir 'listener_restore_service.previous.exe'
