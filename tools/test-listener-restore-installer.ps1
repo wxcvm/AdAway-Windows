@@ -53,7 +53,6 @@ try {
     if ((Test-Path (Join-Path $dir 'listener_restore_service.exe')) -or (Test-Path (Join-Path $dir 'listener_restore_setup.exe'))) {
         throw 'Service binary remains after uninstall'
     }
-    Write-Host 'Actual Inno installation, protected-path validation, SCM configuration and uninstall passed'
 } finally {
     if (Test-Path $log) { Get-Content -LiteralPath $log -Tail 100 | Write-Host }
     foreach ($p in @($env:ProgramFiles,$dir,(Join-Path $dir 'listener_restore_setup.exe'),(Join-Path $dir 'listener_restore_service.exe'))) {
@@ -74,3 +73,11 @@ try {
     }
     if ((Test-Path $receipt) -and ((Get-Item $receipt).GetValueNames() -contains $ip)) { Remove-ItemProperty -Path $receipt -Name $ip }
 }
+
+# Reaching this point requires the complete try block and cleanup to finish
+# without a terminating error. Do not mask unexpected native or cmdlet errors.
+if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'Fixture service remains after cleanup' }
+if (Get-NetIPAddress -IPAddress $ip -ErrorAction SilentlyContinue) { throw 'Fixture address remains after cleanup' }
+if ((Test-Path $receipt) -and ((Get-Item $receipt).GetValueNames() -contains $ip)) { throw 'Fixture receipt remains after cleanup' }
+Write-Host 'Actual Inno installation, protected-path validation, SCM configuration, standard-user receipts, uninstall and cleanup passed'
+

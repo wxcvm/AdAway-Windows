@@ -58,8 +58,13 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Explicit-CA OpenSSL HTTPS receipt failed: $LASTEXITCODE" }
     # A DNS identity not present in the certificate must fail. Use an IP
     # reference identity (no SNI) for the localhost certificate.
-    & $client --tls-fixture-ca $Ip 18449 $Ip $ca
-    if ($LASTEXITCODE -ne 23) { throw "Mismatched certificate identity was not rejected: $LASTEXITCODE" }
+    # Keep the expected nonzero code local to the child process. Direct
+    # invocation would leave LASTEXITCODE=23 in the Actions pwsh wrapper.
+    # Start-Process returns an independently checked exit code and does not
+    # overwrite the wrapper's last successful native invocation.
+    $negative=Start-Process -FilePath $client -ArgumentList @('--tls-fixture-ca',$Ip,'18449',$Ip,('"'+$ca+'"')) -NoNewWindow -Wait -PassThru
+    if ($negative.ExitCode -ne 23) { throw "Mismatched certificate identity was not rejected: $($negative.ExitCode)" }
+    Write-Host "Expected certificate identity rejection: $($negative.ExitCode)"
     Write-Host 'Actual installed service + non-admin Webserver + fresh HTTP and explicit-CA HTTPS receipts passed'
 
 } finally {

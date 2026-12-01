@@ -73,3 +73,7 @@
 ## 第十五阶段：可复现的真机验收附件
 
 新增仅本仓库指定 PR 分支完整前置 CI 成功后生成的 `listener-restore-manual-acceptance` Actions 附件。只收集正常候选安装器、普通 ZIP、只读验收脚本和说明，附提交、运行号、真实签名状态及 SHA256。排除静默 CI fixture，不发布到 Release/feed，不自动安装。附件明确标记重启和 AdGuard 尚未验证；不将哈希视为代码签名。为避免取消 46555180396 的验收，本轮先独立分支暂存，待 CI 结论后推进 PR。
+
+## 第十六阶段：端到端实际通过，修正测试退出状态
+
+46555180396 的实际日志包含 fixture_tls_state=1 protocol=TLSv1.3 verify=0、错误身份 fixture_tls_state=3 verify=64，且实际普通用户 HTTP/HTTPS 和 Inno 安装/卸载均报告通过。随后 Actions 步骤退出 1，没有额外业务断言失败日志；最可能是预期的 native 退出码 23 残留在 PowerShell wrapper。将负向调用改为独立 Start-Process 并严格校验 ExitCode==23，不无条件清零 LASTEXITCODE、不忽略异常；成功日志移动到全部清理验证后，并核对 fixture 服务、地址及 receipt 均不存在。合入第十五阶段 CI 通过后才生成的真机验收附件。新的完整 CI 仍需验证；未发布正式包，未验证实际两次 Windows 11 重启或 AdGuard 请求。
