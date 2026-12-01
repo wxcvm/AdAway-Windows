@@ -1,0 +1,31 @@
+# Windows 11 实际开机免 UAC 验收
+
+此处不是安装教程，也不代表候选安装包已发布。只有候选安装包实装及普通用户 CI 通过后才在有备份的测试电脑进行以下操作。Windows Server hosted runner 的 SCM 重启、地址丢失模拟不能替代 Windows 11 整机重启。
+
+## 准备
+
+- 使用待验收的普通 Windows 安装包和独立管理员恢复服务安装包，记录两个版本、SHA256 与 commit。
+- 复制现有监听授权，首次安装时明确确认管理员授权；在普通 ADBlock 中保存同一监听地址、端口并启用“启动时恢复缺失地址”和“开机自启动”。
+- 确认现有 CA 信任及 AdGuard 联动配置；不为通过验收关闭 UAC、证书校验或系统安全策略。
+- 不在测试中使用以管理员权限运行主程序、手动启动恢复服务或提前创建监听地址作为替代。
+
+## 两次完整重启
+
+1. 使用 Windows“重启”（不是睡眠、休眠或仅注销），登录原来的交互账号。观察从登录到 ADBlock 托盘出现是否要求管理员权限；不要手动启动 ADBlock 或批准额外 UAC。
+2. 在普通 PowerShell 运行本仓库的只读证据采集工具。把路径替换为实际安装位置；如需要，明确传入该 Webserver 已知的 CA 公钥证书（不导入证书、不使用私钥）。
+3. 保留第一份 JSON，并实际在 AdGuard 中发起 HTTP、HTTPS 测试请求，核对 ADBlock 收到请求和实际拦截状态。
+4. 再完整重启一次，重复第 1–3 步并保留第二份 JSON。
+
+    powershell -NoProfile -File .\tools\verify-listener-restore-boot.ps1 -Executable 'D:\ADBlock\webserver.exe'
+
+也可以在普通 PowerShell 中直接执行脚本；如果执行策略阻止脚本，按组织策略使用可信签名或批准的方式执行，不要求关闭策略。可选参数 -CaFile 指向该安装实例的已知 CA 证书，以进行显式证书验证。
+
+## 判定
+
+两次 JSON 的 BootTime 必须不同；每次 ServiceState=Running、ServiceStartMode=Auto、WebserverElevated=false、SameInteractiveUser=true、HkcuAutostartPresent=true，授权 tuple 一致且每个已启用地址的 HTTP/HTTPS 新鲜 nonce 回执均通过。
+
+还必须有人明确记录两次登录均没有自动 UAC，以及 AdGuard 实际请求通过。脚本不能证明安全桌面上未出现提示，也不验证 AdGuard 自身拦截效果。任何错误均为失败或未验收，不得用旧测试结果替代。
+
+## 失败处理
+
+保持原有设置，记录失败步骤、错误码、服务状态和候选版本；不要通过关闭 UAC、自动提权主程序或放宽文件权限掩盖问题。只读工具不安装、不启动或停止服务、不创建地址、不更改信任库。需要回退时，由管理员使用经过验证的独立卸载流程，普通 Adblock 继续按原版方式运行。
