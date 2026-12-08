@@ -1457,7 +1457,7 @@ jobs:
           name: listener-restore-manual-acceptance
           path: listener-restore-acceptance/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
 
       - name: Publish Windows Release (ZIP and installer; unsigned when configured)
         if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/publish/win11-webserver-v'))
