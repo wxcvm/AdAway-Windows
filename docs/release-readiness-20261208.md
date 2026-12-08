@@ -19,3 +19,7 @@ Status: candidate preparation only; version 1.96 is a proposal, not a version bu
 #38 libwebsockets is NO-GO until Windows response completeness and lifecycle checks pass. Wintun global capture, durable OS network rollback and AdGuard live log synchronization are not implemented as production features. #51 tracks source comparison limits. Keep these separate and accurately labeled; do not delete existing functionality.
 
 Existing SIGNING.md allows explicitly labeled unsigned desktop distribution, not a claim of publisher trust. Do not disable Windows security controls. Record commit, artifacts, checks, physical acceptance and approval before publishing. An unchecked item is not a pass.
+
+## Version staging
+
+The owner requested release. The candidate branch now stages 1.96 consistently in the desktop header, installer and release workflow, retaining the existing unsigned desktop policy. This is not a publication: #97 listener restoration and #37 licensing work remain separate, and the complete integrated candidate must be verified before release. Do not publish from this partial candidate as if those changes were included.
