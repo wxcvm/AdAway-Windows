@@ -23,3 +23,7 @@ Existing SIGNING.md allows explicitly labeled unsigned desktop distribution, not
 ## Version staging
 
 The owner requested release. The candidate branch now stages 1.96 consistently in the desktop header, installer and release workflow, retaining the existing unsigned desktop policy. This is not a publication: #97 listener restoration and #37 licensing work remain separate, and the complete integrated candidate must be verified before release. Do not publish from this partial candidate as if those changes were included.
+
+## Attribution staging
+
+The attribution text from #37 is integrated into this candidate and staged with the portable archive and Inno Setup dist tree. This is an inventory, not a complete SBOM or distribution authorization. The original licensing compatibility gate remains unchecked; do not interpret artifact creation as release clearance.

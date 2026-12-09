@@ -556,6 +556,7 @@ jobs:
           ./build.sh
           cp -r resources dist/resources
           cp README.txt dist/README.txt
+          cp THIRD_PARTY_LICENSES.md dist/THIRD_PARTY_LICENSES.md
           cp start.bat dist/start.bat
 
       - name: Test Mongoose shared TLS manager context with pinned OpenSSL 3.5.9
@@ -1202,7 +1203,9 @@ jobs:
           if [ -f webserver.ini ]; then
             echo "::error::Smoke-test GUI preferences leaked into the package"; exit 1
           fi
+          test -s THIRD_PARTY_LICENSES.md
           powershell -NoProfile -Command "Compress-Archive -Path .\* -DestinationPath '$GITHUB_WORKSPACE\adblock-webserver-win64.zip' -Force"
+          python -c "import zipfile; z = zipfile.ZipFile(r'$GITHUB_WORKSPACE/adblock-webserver-win64.zip'); assert any(n.replace(chr(92), '/').rstrip('/') == 'THIRD_PARTY_LICENSES.md' for n in z.namelist()), 'Missing licensing inventory in portable package'"
           ls -la "$GITHUB_WORKSPACE/adblock-webserver-win64.zip"
 
       - name: Upload artifact
