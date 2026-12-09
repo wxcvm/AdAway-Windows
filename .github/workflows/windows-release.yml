@@ -26,7 +26,7 @@ jobs:
       # Single source of truth for the release tag: the installer attach step
       # used to hardcode the tag, so every version bump uploaded the new
       # installer onto the PREVIOUS release and the new one shipped zip-only.
-      TAG: win11-webserver-v1.95
+      TAG: win11-webserver-v1.96
       # User-approved temporary release policy: unsigned Windows distributions.
       # Switch to '0' only after trusted Authenticode release signing is ready.
       WINDOWS_UNSIGNED_RELEASE: '1'
@@ -556,6 +556,7 @@ jobs:
           ./build.sh
           cp -r resources dist/resources
           cp README.txt dist/README.txt
+          cp THIRD_PARTY_LICENSES.md dist/THIRD_PARTY_LICENSES.md
           cp start.bat dist/start.bat
 
       - name: Test Mongoose shared TLS manager context with pinned OpenSSL 3.5.9
@@ -1202,7 +1203,9 @@ jobs:
           if [ -f webserver.ini ]; then
             echo "::error::Smoke-test GUI preferences leaked into the package"; exit 1
           fi
+          test -s THIRD_PARTY_LICENSES.md
           powershell -NoProfile -Command "Compress-Archive -Path .\* -DestinationPath '$GITHUB_WORKSPACE\adblock-webserver-win64.zip' -Force"
+          python -c "import zipfile; z = zipfile.ZipFile(r'$GITHUB_WORKSPACE/adblock-webserver-win64.zip'); assert any(n.replace(chr(92), '/').rstrip('/') == 'THIRD_PARTY_LICENSES.md' for n in z.namelist()), 'Missing licensing inventory in portable package'"
           ls -la "$GITHUB_WORKSPACE/adblock-webserver-win64.zip"
 
       - name: Upload artifact
@@ -1406,6 +1409,7 @@ jobs:
             --title "ADBlock Windows v${VERSION} (x64 · 未签名)" \
             --notes "Windows ${VERSION} 正式构建（x64 · 未签名）。
 
+          - v1.96：总览整合本地拦截结果、请求记录与订阅状态；导航及联动诊断层级优化。统计保留原始计数，不将异常比率伪装成有效数据。TLS 冷却、WebSocket 推送及监听生命周期相关修复纳入当前候选。
           - 统一日志中心：本地请求、进程活动和域名拦截排行使用同一界面，保留本地来源统计。
           - 可手动导入 AdGuard Filtering Log ProtocolVersion 1 JSON；导入结果与 AdAway 本地记录分开显示和计数，支持原始时间/时区、远程地址与匹配规则详情。此功能为离线快照，不提供实时同步。
           - v1.91 修复：合法的空 AdGuard 日志可清除旧导入快照；损坏文件不再被误报为超限，原有快照仍保留。
