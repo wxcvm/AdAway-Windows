@@ -1161,6 +1161,56 @@ jobs:
             Remove-Item -LiteralPath $res -Recurse -Force -ErrorAction SilentlyContinue
           }
 
+      - name: Autostart commands preserve active server and control token
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'dist\webserver.exe').Path
+          $res = Join-Path $env:RUNNER_TEMP ('autostart-active-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $res | Out-Null
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          function Read-Startup {
+            $p = (Get-ItemProperty -LiteralPath $runKey).PSObject.Properties['ADBlockWebServer']
+            if ($null -ne $p) { return $p.Value }
+          }
+          if ($null -ne (Read-Startup)) { throw 'Previous registry test left an entry' }
+          $server = $null
+          try {
+            $args = @('--resources',('"' + $res + '"'),'--listen-ipv4','127.0.0.1','--listen-ipv6','-','--http-port','18082','--https-port','18445','--stats-port','18686','--no-gui')
+            $server = Start-Process -FilePath $exe -ArgumentList $args -PassThru
+            $token = Join-Path $res 'control_token.txt'
+            $deadline = (Get-Date).AddSeconds(25)
+            do {
+              if ($server.HasExited) { throw "Server exited: $($server.ExitCode)" }
+              $ready = $false
+              if (Test-Path -LiteralPath $token) {
+                try {
+                  $reply = Invoke-WebRequest -Uri 'http://127.0.0.1:18686/internal-stats' -TimeoutSec 2 -NoProxy
+                  $ready = $reply.StatusCode -eq 200
+                } catch {}
+              }
+              if (!$ready) { Start-Sleep -Milliseconds 200 }
+            } until ($ready -or (Get-Date) -ge $deadline)
+            if (!$ready) { throw 'Server did not become ready' }
+            $before = (Get-FileHash -LiteralPath $token -Algorithm SHA256).Hash
+            foreach ($mode in @('--install-autostart','--uninstall-autostart')) {
+              $proc = Start-Process -FilePath $exe -ArgumentList @('--resources',('"' + $res + '"'),$mode) -PassThru
+              if (!$proc.WaitForExit(15000)) { $proc.Kill(); throw "Timed out: $mode" }
+              if ($proc.ExitCode -ne 0) { throw "$mode exited $($proc.ExitCode)" }
+              $entry = Read-Startup
+              if ($mode -eq '--install-autostart') {
+                if (!$entry -or $entry -notmatch '--minimized') { throw 'Running server prevented registration' }
+              } elseif ($null -ne $entry) { throw 'Running server prevented unregistration' }
+              if ($server.HasExited) { throw 'Registry command stopped active server' }
+              if ((Get-FileHash -LiteralPath $token -Algorithm SHA256).Hash -ne $before) { throw 'Registry command changed active server token' }
+              if ((Invoke-WebRequest -Uri 'http://127.0.0.1:18686/internal-stats' -TimeoutSec 3 -NoProxy).StatusCode -ne 200) { throw 'Active server stopped serving requests' }
+            }
+          } finally {
+            if ($null -ne $server -and !$server.HasExited) { $server.Kill(); $server.WaitForExit() }
+            if ($null -ne (Read-Startup)) { Remove-ItemProperty -LiteralPath $runKey -Name ADBlockWebServer }
+            Remove-Item -LiteralPath $res -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Code-sign webserver.exe (when signing secrets are configured)
         shell: msys2 {0}
         env:
