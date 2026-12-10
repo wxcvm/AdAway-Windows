@@ -1373,6 +1373,56 @@ jobs:
             throw 'listener restore candidate installer missing'
           }
 
+      - name: Test unified build receipt with inert files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./tools/unified-build-inputs.ps1
+          $root = Join-Path $env:RUNNER_TEMP ('unified-receipt-' + [Guid]::NewGuid().ToString('N'))
+          $pin = 'a' * 64
+          $paths = @('installer.iss','listener_restore_service_candidate.exe','listener_restore_setup_candidate.exe','listener_restore_install_acl_candidate.exe','dist-service-candidate/adblock-listener-restore-candidate.exe')
+          function Expect-ReceiptRefusal([string]$Message) {
+            $rejected = $false
+            try { Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $pin }
+            catch {
+              if ($_.Exception.Message -notlike "$Message*") { throw }
+              $rejected = $true
+            }
+            if (!$rejected) { throw "Expected receipt refusal: $Message" }
+          }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          try {
+            foreach ($relative in $paths) {
+              $file = Join-Path $root $relative
+              New-Item -ItemType Directory -Path (Split-Path -Parent $file) -Force | Out-Null
+              Set-Content -LiteralPath $file -Value $relative -Encoding utf8
+            }
+            New-Item -ItemType Directory -Path (Join-Path $root 'dist-unified-candidate') | Out-Null
+            $receipt = Join-Path $root 'dist-unified-candidate/build-inputs.json'
+            Expect-ReceiptRefusal 'Missing unified build input receipt'
+            $snapshot = Get-UnifiedInputSnapshot -Root $root
+            $record = [ordered]@{schema=1; publisherCertificateSha256=$pin; inputs=$snapshot}
+            $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding utf8
+            Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $pin
+            foreach ($relative in $paths) {
+              $file = Join-Path $root $relative
+              Set-Content -LiteralPath $file -Value 'different build input' -Encoding utf8
+              Expect-ReceiptRefusal 'Unified build input changed:'
+              Set-Content -LiteralPath $file -Value $relative -Encoding utf8
+              Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $pin
+            }
+            $record.publisherCertificateSha256 = 'b' * 64
+            $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding utf8
+            Expect-ReceiptRefusal 'Invalid unified build input receipt'
+            $record.publisherCertificateSha256 = $pin
+            $record.inputs.Remove('installer.iss')
+            $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding utf8
+            Expect-ReceiptRefusal 'Unified build input set changed'
+            Write-Host 'Unified build receipt accepts unchanged inputs and rejects missing, changed or mixed inputs'
+          } finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+          }
+
       - name: Reject untrusted unified installer signing inputs
         shell: pwsh
         run: |
