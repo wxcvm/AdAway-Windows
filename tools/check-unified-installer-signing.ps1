@@ -47,6 +47,12 @@ try {
 } finally {
     $sha.Dispose()
 }
+if ($Phase -eq 'FinalBundle') {
+    . (Join-Path $PSScriptRoot 'unified-build-inputs.ps1')
+    Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $PublisherCertificateSha256
+    $outer = Join-Path $root 'dist-unified-candidate/adblock-unified-candidate.exe'
+    Write-Output "Signed outer SHA256: $((Get-FileHash -LiteralPath $outer -Algorithm SHA256).Hash)"
+}
 Write-Output "Unified installer signing preflight passed: $Phase"
 # This verifies files at the build boundary, not the embedded bytes, install
 # transaction, runtime publisher check, UAC observation, or release approval.
