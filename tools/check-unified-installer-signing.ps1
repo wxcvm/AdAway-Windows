@@ -21,7 +21,7 @@ $relativePaths = @(
     'dist-service-candidate/adblock-listener-restore-candidate.exe'
 )
 if ($Phase -eq 'FinalBundle') {
-    $relativePaths += 'dist-installer/adblock-webserver-setup.exe'
+    $relativePaths += 'dist-unified-candidate/adblock-unified-candidate.exe'
 }
 $sha = [Security.Cryptography.SHA256]::Create()
 try {
