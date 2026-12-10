@@ -34,4 +34,6 @@ Windows curl 使用 Schannel 时，本地 CA 可能因撤销状态未知而拒�
 
 ## 测试附件来源
 
-仅在本仓库的 #97 对应分支完整 CI 通过后生成 Actions 附件 `listener-restore-manual-acceptance`。其中包含独立候选安装器、普通 Webserver ZIP、验收脚本、文档、BUILD-INFO.json 和 SHA256SUMS.txt。先核对 Actions 来源、提交与 SHA256；哈希仅用于完整性核对，不等同于 Authenticode 签名。候选包未签名时应明确记录，限受控测试机，不分发到日常用户或自动更新源。附件不包含静默 CI fixture，不证明真实重启或 AdGuard 验收完成。
+仅在本仓库 #97 原候选分支或 #100 集成候选分支的 GitHub-hosted Windows 完整 CI 通过后生成 Actions 附件 `listener-restore-manual-acceptance`。其中包含独立候选安装器、普通 Webserver ZIP、验收脚本、文档、BUILD-INFO.json 和 SHA256SUMS.txt。先核对 Actions 来源、提交与 SHA256；哈希仅用于完整性核对，不等同于 Authenticode 签名。候选包未签名时应明确记录，限受控测试机，不分发到日常用户或自动更新源。附件不包含静默 CI fixture，不证明真实重启或 AdGuard 验收完成。
+
+集成候选应优先使用 #100 对应的同一次运行附件，不混用 #97 的旧 Webserver 或独立恢复服务。下载并解压附件后，验收脚本位于附件根目录（仓库源码中的路径则是 `tools/verify-listener-restore-boot.ps1`）。请先保留现有配置、规则和 CA 的备份，并按受控测试机流程核对两个组件的来源；不要将未签名候选用于日常自动更新。
