@@ -1408,6 +1408,33 @@ jobs:
           }
           Write-Host 'Unified installer refused untrusted and missing signing inputs; ordinary desktop policy unchanged'
 
+      - name: Compile isolated unified installer syntax fixture (never execute or publish)
+        if: runner.environment == 'github-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/unified-installer-restore-20261210'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compiler = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          $ordinary = 'dist-installer/adblock-webserver-setup.exe'
+          $payload = 'dist-service-candidate/adblock-listener-restore-candidate.exe'
+          $candidate = 'dist-unified-candidate/adblock-unified-candidate.exe'
+          $before = (Get-FileHash -LiteralPath $ordinary -Algorithm SHA256).Hash
+          $hash = (Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash
+          if (Test-Path -LiteralPath 'dist-unified-candidate') { throw 'Unexpected unified output directory' }
+          # This is a compiler-only negative-trust fixture, not the supported
+          # signed build target. Never execute or upload the resulting EXE.
+          try {
+            & $compiler '/DUnifiedRestoreBundle=1' "/DUnifiedRestorePayloadSha256=$hash" installer.iss
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $candidate -PathType Leaf)) {
+              throw 'Unified syntax fixture failed to compile'
+            }
+            if ((Get-FileHash -LiteralPath $ordinary -Algorithm SHA256).Hash -ne $before) {
+              throw 'Unified build changed the ordinary installer'
+            }
+          } finally {
+            Remove-Item -LiteralPath 'dist-unified-candidate' -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          if (Test-Path -LiteralPath 'dist-unified-candidate') { throw 'Compile-only fixture output was not removed' }
+
       - name: Test actual listener restore installer and uninstall on hosted Windows
         if: runner.environment == 'github-hosted'
         shell: pwsh
