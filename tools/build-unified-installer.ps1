@@ -13,10 +13,13 @@ $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'Windows build runner required.' }
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 & (Join-Path $PSScriptRoot 'check-unified-installer-signing.ps1') -Phase ServicePayload -PublisherCertificateSha256 $PublisherCertificateSha256 -BuildRoot $root
-$payload = Join-Path $root 'dist-service-candidate/adblock-listener-restore-candidate.exe'
-$hash = (Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash
+. (Join-Path $PSScriptRoot 'unified-build-inputs.ps1')
+$before = Get-UnifiedInputSnapshot -Root $root
+$hash = $before['dist-service-candidate/adblock-listener-restore-candidate.exe']
 $out = Join-Path $root 'dist-unified-candidate/adblock-unified-candidate.exe'
-if (Test-Path -LiteralPath $out) { throw 'Refusing to overwrite an existing unified candidate.' }
+if (Test-Path -LiteralPath (Split-Path -Parent $out)) {
+    throw 'Refusing to reuse an existing unified candidate output directory.'
+}
 $compilerPath = (Resolve-Path -LiteralPath $Compiler).Path
 Push-Location $root
 try {
@@ -24,10 +27,17 @@ try {
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $out -PathType Leaf)) {
         throw 'Unified candidate compilation failed.'
     }
-    if ((Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash -ne $hash) {
-        throw 'Service payload changed during build; discard candidate.'
-    }
+    Assert-UnifiedInputSnapshot -Expected $before -Actual (Get-UnifiedInputSnapshot -Root $root)
     & (Join-Path $PSScriptRoot 'check-unified-installer-signing.ps1') -Phase ServicePayload -PublisherCertificateSha256 $PublisherCertificateSha256 -BuildRoot $root
+    Assert-UnifiedInputSnapshot -Expected $before -Actual (Get-UnifiedInputSnapshot -Root $root)
+    $receiptPath = Join-Path (Split-Path -Parent $out) 'build-inputs.json'
+    if (Test-Path -LiteralPath $receiptPath) { throw 'Refusing to overwrite build input receipt.' }
+    [ordered]@{
+        schema = 1
+        publisherCertificateSha256 = $PublisherCertificateSha256.ToUpperInvariant()
+        inputs = $before
+    } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receiptPath -Encoding utf8
+    Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $PublisherCertificateSha256
     Write-Output "Built isolated candidate: $out"
     Write-Output 'Outer Authenticode signing and FinalBundle preflight still required. Not a release asset.'
 } finally {
