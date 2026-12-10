@@ -1477,7 +1477,7 @@ jobs:
       # (including actual installation, standard-user receipts and uninstall)
       # succeeds. Never include the silent CI fixture or private key material.
       - name: Prepare listener restore manual acceptance package
-        if: success() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/listener-restore-service-96'
+        if: success() && runner.environment == 'github-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'feat/listener-restore-service-96' || github.event.pull_request.head.ref == 'test/listener-restore-autostart-integration-20261210')
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1508,7 +1508,7 @@ jobs:
           } | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
 
       - name: Upload listener restore manual acceptance package (PR only)
-        if: success() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/listener-restore-service-96'
+        if: success() && runner.environment == 'github-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'feat/listener-restore-service-96' || github.event.pull_request.head.ref == 'test/listener-restore-autostart-integration-20261210')
         uses: actions/upload-artifact@v4
         with:
           name: listener-restore-manual-acceptance
