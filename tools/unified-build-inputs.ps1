@@ -17,6 +17,28 @@ function Get-UnifiedInputSnapshot {
         }
         $files[$relative] = (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash
     }
+    # Conservatively inventory the complete desktop staging tree. Schema 2
+    # distinguishes these receipts from pre-inventory build evidence.
+    $dist = Get-Item -LiteralPath (Join-Path $Root 'dist') -Force -ErrorAction Stop
+    if (!$dist.PSIsContainer -or ($dist.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Missing or redirected unified desktop staging directory.'
+    }
+    $pending = [Collections.Generic.Stack[string]]::new()
+    $pending.Push($dist.FullName)
+    $hasDesktop = $false
+    while ($pending.Count -gt 0) {
+        $dir = $pending.Pop()
+        foreach ($item in (Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop | Sort-Object -Property Name)) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Redirected unified desktop staging item: $($item.Name)"
+            }
+            if ($item.PSIsContainer) { $pending.Push($item.FullName); continue }
+            $relative = 'dist/' + [IO.Path]::GetRelativePath($dist.FullName, $item.FullName).Replace('\','/')
+            $files.Add($relative, (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256 -ErrorAction Stop).Hash)
+            if ($relative -ieq 'dist/webserver.exe') { $hasDesktop = $true }
+        }
+    }
+    if (!$hasDesktop) { throw 'Unified desktop staging is missing webserver.exe.' }
     return $files
 }
 function Assert-UnifiedInputSnapshot {
@@ -45,7 +67,7 @@ function Read-UnifiedBuildReceipt {
     }
     $receipt = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable -ErrorAction Stop
     if ($receipt -isnot [System.Collections.IDictionary] -or
-        $receipt.schema -ne 1 -or
+        $receipt.schema -ne 2 -or
         $receipt.publisherCertificateSha256 -isnot [string] -or
         $receipt.publisherCertificateSha256 -ine $PublisherCertificateSha256 -or
         $receipt.inputs -isnot [System.Collections.IDictionary]) {

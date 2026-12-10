@@ -1380,7 +1380,7 @@ jobs:
           . ./tools/unified-build-inputs.ps1
           $root = Join-Path $env:RUNNER_TEMP ('unified-receipt-' + [Guid]::NewGuid().ToString('N'))
           $pin = 'a' * 64
-          $paths = @('installer.iss','listener_restore_service_candidate.exe','listener_restore_setup_candidate.exe','listener_restore_install_acl_candidate.exe','dist-service-candidate/adblock-listener-restore-candidate.exe')
+          $paths = @('installer.iss','listener_restore_service_candidate.exe','listener_restore_setup_candidate.exe','listener_restore_install_acl_candidate.exe','dist-service-candidate/adblock-listener-restore-candidate.exe','dist/webserver.exe','dist/resources/nested/demo.dat')
           function Expect-ReceiptRefusal([string]$Message) {
             $rejected = $false
             try { Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $pin }
@@ -1401,7 +1401,7 @@ jobs:
             $receipt = Join-Path $root 'dist-unified-candidate/build-inputs.json'
             Expect-ReceiptRefusal 'Missing unified build input receipt'
             $snapshot = Get-UnifiedInputSnapshot -Root $root
-            $record = [ordered]@{schema=1; publisherCertificateSha256=$pin; inputs=$snapshot}
+            $record = [ordered]@{schema=2; publisherCertificateSha256=$pin; inputs=$snapshot}
             $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding utf8
             Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $pin
             foreach ($relative in $paths) {
@@ -1411,6 +1411,20 @@ jobs:
               Set-Content -LiteralPath $file -Value $relative -Encoding utf8
               Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $pin
             }
+            $added = Join-Path $root 'dist/resources/nested/unlisted.bin'
+            Set-Content -LiteralPath $added -Value 'not in receipt' -Encoding utf8
+            Expect-ReceiptRefusal 'Unified build input set changed'
+            Remove-Item -LiteralPath $added
+            Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $pin
+            $removed = Join-Path $root 'dist/resources/nested/demo.dat'
+            Remove-Item -LiteralPath $removed
+            Expect-ReceiptRefusal 'Unified build input set changed'
+            Set-Content -LiteralPath $removed -Value 'dist/resources/nested/demo.dat' -Encoding utf8
+            Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $pin
+            $record.schema = 1
+            $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding utf8
+            Expect-ReceiptRefusal 'Invalid unified build input receipt'
+            $record.schema = 2
             $record.publisherCertificateSha256 = 'b' * 64
             $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding utf8
             Expect-ReceiptRefusal 'Invalid unified build input receipt'

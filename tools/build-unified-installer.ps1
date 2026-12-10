@@ -33,7 +33,7 @@ try {
     $receiptPath = Join-Path (Split-Path -Parent $out) 'build-inputs.json'
     if (Test-Path -LiteralPath $receiptPath) { throw 'Refusing to overwrite build input receipt.' }
     [ordered]@{
-        schema = 1
+        schema = 2
         publisherCertificateSha256 = $PublisherCertificateSha256.ToUpperInvariant()
         inputs = $before
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receiptPath -Encoding utf8
