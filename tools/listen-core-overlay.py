@@ -69,7 +69,8 @@ int main(int argc, char *argv[]) {
     if (s.listeners.explicit_pair && !*s.listeners.ipv4 && !*s.listeners.ipv6) {
         LOG_FATAL("At least one listener family must be enabled"); return EXIT_FAILURE;
     }
-    DWORD address_start_error=s.auto_create ? ms_startup(&s.listeners,s.bind_ip,s.bind_all,s.http_port,s.https_port) : NO_ERROR;
+    /* Registration/unregistration is a registry-only command. Never invoke the address helper. */
+    DWORD address_start_error=(s.autostart==0 && s.auto_create) ? ms_startup(&s.listeners,s.bind_ip,s.bind_all,s.http_port,s.https_port) : NO_ERROR;
     if (address_start_error) LOG_WARN("Managed listener preparation failed (%lu); response listeners remain stopped",(unsigned long)address_start_error);
     /* Autostart entry self-heal:''')
     hook('''        args.bind_all = s.bind_all;''', '''        args.bind_all = s.bind_all;

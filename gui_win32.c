@@ -2730,6 +2730,27 @@ static void show_adguard_assistant(HWND hwnd) {
     gui_show_adguard_home_wizard(hwnd, &state, first_lan_ip);
 }
 
+/* All GUI autostart entry points use the same saved-settings command.
+ * Never report a failed registry write as a successful toggle. */
+static bool set_gui_autostart(bool enable) {
+    if (!enable) return win32_autostart_set(false,NULL)==0;
+    struct restart_command *prepared=NULL;
+    if (restart_prepare(g_res,true,&prepared)) return false;
+    char command[2048];
+    int length=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,prepared->command,-1,command,sizeof(command),NULL,NULL);
+    free(prepared);
+    return length>0 && win32_autostart_set(true,command)==0;
+}
+
+static void show_autostart_result(HWND hwnd,bool enable) {
+    bool ok=set_gui_autostart(enable);
+    SendDlgItemMessageW(hwnd,IDM_AUTOSTART,BM_SETCHECK,
+        win32_autostart_installed() ? BST_CHECKED : BST_UNCHECKED,0);
+    if (ok) swprintf(g_status,4096,L"开机自启动已%ls",enable ? L"启用" : L"关闭");
+    else swprintf(g_status,4096,L"开机自启动设置失败，请检查当前用户的启动项权限。");
+    InvalidateRect(hwnd,NULL,FALSE);
+}
+
 static void tray_menu(HWND hwnd) {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | MF_ENABLED, 3001, L"打开仪表盘");
@@ -2750,14 +2771,7 @@ static void tray_menu(HWND hwnd) {
     } else if (cmd == 3002) {
         HWND chk = GetDlgItem(hwnd, IDM_AUTOSTART);
         bool on = SendMessageW(chk, BM_GETCHECK, 0, 0) != BST_CHECKED;
-        char ccmd[2048], exe[MAX_PATH];
-        get_module_path_utf8(exe, sizeof(exe));
-        snprintf(ccmd, sizeof(ccmd), "\"%s\" --resources \"%s\" --http-port %d --https-port %d --minimized",   /* --no-gui started without a tray icon after logon */
-                 exe, g_res, g_http_port, g_https_port);
-        win32_autostart_set(on, ccmd);
-        SendMessageW(chk, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
-        swprintf(g_status, 4096, L"开机自启动已%ls", on ? L"启用" : L"关闭");
-        InvalidateRect(hwnd, NULL, FALSE);
+        show_autostart_result(hwnd,on);
     } else if (cmd == 3005) {
         show_adguard_assistant(hwnd);
     } else if (cmd == 3006) {
@@ -3848,12 +3862,7 @@ static void update_button_refresh(HWND hwnd) {
 
 static bool refresh_owned_autostart(void) {
     if (!win32_autostart_installed()) return true;
-    struct restart_command *prepared=NULL;
-    if (restart_prepare(g_res,true,&prepared)) return false;
-    char command[2048];
-    int length=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,prepared->command,-1,command,sizeof(command),NULL,NULL);
-    free(prepared);
-    return length>0 && win32_autostart_set(true,command)==0;
+    return set_gui_autostart(true);
 }
 
 /* ── "应用日志" page ──────────────────────────────────────────────
@@ -5279,13 +5288,7 @@ static LRESULT CALLBACK gui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (id == IDM_AUTOSTART) {
                 HWND chk = GetDlgItem(hwnd, IDM_AUTOSTART);
                 bool on = SendMessageW(chk, BM_GETCHECK, 0, 0) == BST_CHECKED;
-                char cmd[2048], exe[MAX_PATH];
-                get_module_path_utf8(exe, sizeof(exe));
-                snprintf(cmd, sizeof(cmd),
-                         "\"%s\" --resources \"%s\" --minimized", exe, g_res);
-                win32_autostart_set(on, cmd);
-                swprintf(g_status, 4096, L"开机自启动已%ls", on ? L"启用" : L"关闭");
-                InvalidateRect(hwnd, NULL, FALSE);
+                show_autostart_result(hwnd,on);
             } else if (id == IDM_DARK) {
                 bool on = SendMessageW(GetDlgItem(hwnd, IDM_DARK), BM_GETCHECK, 0, 0) == BST_CHECKED;
                 g_theme_pref = on ? 1 : 0;
