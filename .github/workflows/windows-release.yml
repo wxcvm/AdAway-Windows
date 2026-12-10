@@ -1373,6 +1373,41 @@ jobs:
             throw 'listener restore candidate installer missing'
           }
 
+      - name: Reject untrusted unified installer signing inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $check = (Resolve-Path 'tools/check-unified-installer-signing.ps1').Path
+          $invalidPin = '0' * 64
+          foreach ($phase in @('ServicePayload','FinalBundle')) {
+            $rejected = $false
+            try {
+              & $check -Phase $phase -PublisherCertificateSha256 $invalidPin
+            } catch {
+              if ($_.Exception.Message -notmatch '^Unified installer (signing rejected|publisher mismatch): listener_restore_service_candidate\.exe') {
+                throw
+              }
+              $rejected = $true
+              Write-Host "Expected refusal ($phase): $($_.Exception.Message)"
+            }
+            if (!$rejected) { throw "Untrusted signing input was accepted ($phase)" }
+          }
+          $empty = Join-Path $env:RUNNER_TEMP ('unified-signing-empty-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $empty | Out-Null
+          try {
+            $missing = $false
+            try {
+              & $check -Phase ServicePayload -PublisherCertificateSha256 $invalidPin -BuildRoot $empty
+            } catch {
+              if ($_.Exception.Message -notmatch '^Missing unified installer signing input: listener_restore_service_candidate\.exe') { throw }
+              $missing = $true
+            }
+            if (!$missing) { throw 'Missing signing input was accepted' }
+          } finally {
+            Remove-Item -LiteralPath $empty -Recurse -Force
+          }
+          Write-Host 'Unified installer refused untrusted and missing signing inputs; ordinary desktop policy unchanged'
+
       - name: Test actual listener restore installer and uninstall on hosted Windows
         if: runner.environment == 'github-hosted'
         shell: pwsh
