@@ -1111,7 +1111,12 @@ jobs:
           $hadIni = Test-Path -LiteralPath $ini
           $savedIni = if ($hadIni) { [IO.File]::ReadAllBytes($ini) } else { $null }
           $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-          if ($null -ne (Get-ItemPropertyValue -Path $runKey -Name ADBlockWebServer -ErrorAction SilentlyContinue)) {
+          function Read-AutostartEntry {
+            $item = Get-ItemProperty -LiteralPath $runKey
+            $property = $item.PSObject.Properties['ADBlockWebServer']
+            if ($null -ne $property) { return $property.Value }
+          }
+          if ($null -ne (Read-AutostartEntry)) {
             throw 'Previous autostart test did not clean up its entry'
           }
           # A missing TEST-NET address is outside managed creation policy.
@@ -1140,7 +1145,7 @@ jobs:
               if ($lines -match 'Managed listener preparation failed|Address auto-creation failed') {
                 throw "Registry-only command attempted address restoration: $mode"
               }
-              $entry = Get-ItemPropertyValue -Path $runKey -Name ADBlockWebServer -ErrorAction SilentlyContinue
+              $entry = Read-AutostartEntry
               if ($mode -eq '--install-autostart') {
                 if (!$entry -or $entry -notmatch '--minimized' -or $entry -match '--(http-port|https-port|stats-port|bind|listen-ipv[46])') {
                   throw 'Autostart entry must use saved listener settings'
