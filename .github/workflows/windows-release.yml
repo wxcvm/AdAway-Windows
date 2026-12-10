@@ -1450,7 +1450,49 @@ jobs:
 
       - name: Test production identity in-place upgrade and preserved data
         shell: pwsh
-        run: ./tools/test-inplace-install.ps1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+          if ($env:GITHUB_EVENT_NAME -ne 'pull_request' -or
+              $event.pull_request.head.repo.full_name -ne $env:GITHUB_REPOSITORY -or
+              $event.pull_request.head.ref -ne 'feat/unified-installer-restore-20261210' -or
+              $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            ./tools/test-inplace-install.ps1
+            return
+          }
+          # Exercise the real outer installer but embed only non-executable
+          # text. No unsigned service payload may execute in this test.
+          $compiler = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          $source = 'installer-unified-runtime-fixture.iss'
+          $inputDir = 'unified-runtime-fixture-input'
+          $outputDir = 'dist-unified-runtime-fixture'
+          foreach ($path in @($source,$inputDir,$outputDir)) {
+            if (Test-Path -LiteralPath $path) { throw "Unexpected fixture path: $path" }
+          }
+          try {
+            New-Item -ItemType Directory -Path $inputDir | Out-Null
+            $payload = Join-Path $inputDir 'adblock-listener-restore-candidate.exe'
+            [IO.File]::WriteAllText((Join-Path (Get-Location) $payload),'INERT CI TEST DATA - NOT AN EXECUTABLE')
+            $hash = (Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash
+            $iss = Get-Content -LiteralPath 'installer.iss' -Raw
+            $old = 'Source: "dist-service-candidate\adblock-listener-restore-candidate.exe"; Flags: dontcopy'
+            if (!$iss.Contains($old) -or !$iss.Contains('OutputDir=dist-unified-candidate')) {
+              throw 'Unified fixture source anchors changed'
+            }
+            $iss = $iss.Replace($old,'Source: "unified-runtime-fixture-input\adblock-listener-restore-candidate.exe"; Flags: dontcopy').Replace('OutputDir=dist-unified-candidate','OutputDir=dist-unified-runtime-fixture')
+            Set-Content -LiteralPath $source -Value $iss -Encoding utf8BOM
+            & $compiler '/DUnifiedRestoreBundle=1' "/DUnifiedRestorePayloadSha256=$hash" $source
+            $fixture = Join-Path $outputDir 'adblock-unified-candidate.exe'
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $fixture -PathType Leaf)) {
+              throw 'Inert unified runtime fixture failed to compile'
+            }
+            ./tools/test-inplace-install.ps1 -UnifiedFixture $fixture
+          } finally {
+            foreach ($path in @($source,$inputDir,$outputDir)) {
+              if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+            }
+          }
+
 
       - name: Smoke-test installed preview executable with real GUI
         if: env.ADBLOCK_PREVIEW_BUILD == '1'
