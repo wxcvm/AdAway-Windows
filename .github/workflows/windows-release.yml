@@ -1089,6 +1089,60 @@ jobs:
           if ($exists2) { throw "autostart key still present after uninstall" }
           Write-Output "autostart uninstalled OK"
 
+      - name: Autostart registry commands do not prepare listener addresses
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'dist\webserver.exe').Path
+          $ini = Join-Path (Split-Path -Parent $exe) 'webserver.ini'
+          $hadIni = Test-Path -LiteralPath $ini
+          $savedIni = if ($hadIni) { [IO.File]::ReadAllBytes($ini) } else { $null }
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          if ($null -ne (Get-ItemPropertyValue -Path $runKey -Name ADBlockWebServer -ErrorAction SilentlyContinue)) {
+            throw 'Previous autostart test did not clean up its entry'
+          }
+          # A missing TEST-NET address is outside managed creation policy.
+          # A regression must report address preparation failure, not create
+          # an address or open a UAC dialog on the CI runner.
+          if (Get-NetIPAddress -IPAddress '192.0.2.123' -ErrorAction SilentlyContinue) {
+            throw 'Unexpected local TEST-NET fixture address'
+          }
+          $res = Join-Path $env:RUNNER_TEMP ('autostart-registry-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $res | Out-Null
+          try {
+            Set-Content -LiteralPath $ini -Encoding ascii -Value @(
+              'listen_ipv4=192.0.2.123', 'listen_ipv6=', 'listener_auto_create=1',
+              'http_port=18082', 'https_port=18445'
+            )
+            foreach ($mode in @('--install-autostart','--uninstall-autostart')) {
+              $log = Join-Path $res 'webserver.log'
+              if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log }
+              $p = Start-Process -FilePath $exe -ArgumentList @('--resources',('"' + $res + '"'),'--no-gui',$mode) -PassThru
+              if (!$p.WaitForExit(15000)) { $p.Kill(); throw "Timed out: $mode" }
+              if ($p.ExitCode -ne 0) { throw "$mode exited $($p.ExitCode)" }
+              $lines = Get-Content -LiteralPath $log -Raw
+              if ($lines -notmatch 'Loaded webserver.ini settings' -or $lines -notmatch 'Autostart .* OK') {
+                throw "Did not observe real registration path: $mode"
+              }
+              if ($lines -match 'Managed listener preparation failed|Address auto-creation failed') {
+                throw "Registry-only command attempted address restoration: $mode"
+              }
+              $entry = Get-ItemPropertyValue -Path $runKey -Name ADBlockWebServer -ErrorAction SilentlyContinue
+              if ($mode -eq '--install-autostart') {
+                if (!$entry -or $entry -notmatch '--minimized' -or $entry -match '--(http-port|https-port|stats-port|bind|listen-ipv[46])') {
+                  throw 'Autostart entry must use saved listener settings'
+                }
+              } elseif ($null -ne $entry) {
+                throw 'Autostart entry was not removed'
+              }
+            }
+          } finally {
+            if ($hadIni) { [IO.File]::WriteAllBytes($ini,$savedIni) }
+            else { Remove-Item -LiteralPath $ini -ErrorAction SilentlyContinue }
+            Remove-ItemProperty -Path $runKey -Name ADBlockWebServer -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $res -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Code-sign webserver.exe (when signing secrets are configured)
         shell: msys2 {0}
         env:
