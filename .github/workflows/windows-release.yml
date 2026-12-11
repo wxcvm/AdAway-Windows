@@ -1485,7 +1485,7 @@ jobs:
           Write-Host 'Unified installer refused untrusted and missing signing inputs; ordinary desktop policy unchanged'
 
       - name: Compile isolated unified installer syntax fixture (never execute or publish)
-        if: runner.environment == 'github-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/unified-installer-restore-20261210'
+        if: runner.environment == 'github-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'feat/unified-installer-restore-20261210' || github.event.pull_request.head.ref == 'integration/adblock-windows-reviewed-20261211')
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1531,7 +1531,7 @@ jobs:
           $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
           if ($env:GITHUB_EVENT_NAME -ne 'pull_request' -or
               $event.pull_request.head.repo.full_name -ne $env:GITHUB_REPOSITORY -or
-              $event.pull_request.head.ref -ne 'feat/unified-installer-restore-20261210' -or
+              $event.pull_request.head.ref -notin @('feat/unified-installer-restore-20261210', 'integration/adblock-windows-reviewed-20261211') -or
               $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
             ./tools/test-inplace-install.ps1
             return
