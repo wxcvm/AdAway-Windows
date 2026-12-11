@@ -15,6 +15,8 @@ $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 & (Join-Path $PSScriptRoot 'check-unified-installer-signing.ps1') -Phase ServicePayload -PublisherCertificateSha256 $PublisherCertificateSha256 -BuildRoot $root
 . (Join-Path $PSScriptRoot 'unified-build-inputs.ps1')
 $before = Get-UnifiedInputSnapshot -Root $root
+. (Join-Path $PSScriptRoot 'unified-desktop-staging.ps1')
+Assert-UnifiedDesktopStaging -Root $root
 $hash = $before['dist-service-candidate/adblock-listener-restore-candidate.exe']
 $out = Join-Path $root 'dist-unified-candidate/adblock-unified-candidate.exe'
 if (Test-Path -LiteralPath (Split-Path -Parent $out)) {

@@ -41,3 +41,12 @@ The isolated signed build target records SHA-256 of the installer script and the
 | Two complete Windows 11 reboots | Ordinary desktop, auto restore, no additional UAC, HTTP/HTTPS and real AdGuard verification |
 
 Release blockers remain: trusted publisher/privileged update path, positive signed-package and handoff validation, real Windows 11 reboot and AdGuard evidence, and licensing/distribution review (#37). Do not publish or alter automatic update feeds on the basis of this design or negative preflight tests.
+
+The isolated unified build also validates the complete staged desktop immediately
+before compiling and during final preflight: mandatory desktop, updater, resources
+and notices, and the recursive ordinary PE imports of the x64 GUI and its local
+DLLs. It inspects files instead of relying on the build machine's PATH. Unknown
+absent imports and unsupported delay imports are rejected rather than silently
+assumed to be provided. The Windows check uses the actual built desktop plus
+disposable missing-file and wrong-binary cases. This is a packaging completeness
+gate, not an Authenticode, installer, startup, or live listener test.

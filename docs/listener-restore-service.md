@@ -77,3 +77,9 @@
 ## 第十六阶段：端到端实际通过，修正测试退出状态
 
 46555180396 的实际日志包含 fixture_tls_state=1 protocol=TLSv1.3 verify=0、错误身份 fixture_tls_state=3 verify=64，且实际普通用户 HTTP/HTTPS 和 Inno 安装/卸载均报告通过。随后 Actions 步骤退出 1，没有额外业务断言失败日志；最可能是预期的 native 退出码 23 残留在 PowerShell wrapper。将负向调用改为独立 Start-Process 并严格校验 ExitCode==23，不无条件清零 LASTEXITCODE、不忽略异常；成功日志移动到全部清理验证后，并核对 fixture 服务、地址及 receipt 均不存在。合入第十五阶段 CI 通过后才生成的真机验收附件。新的完整 CI 仍需验证；未发布正式包，未验证实际两次 Windows 11 重启或 AdGuard 请求。
+
+## 中断授权：候选分支整合（未发版）
+
+显式重新授权时，如果上次在切换为手动启动后中断，先验证已有服务身份和配置；只有新配置实际启动成功才恢复自动启动。若旧 worker 有待恢复备份，先完成恢复，不进入授权；失败回滚时原本为手动的服务保持手动、停止。Program Files 本身仍使用完整 ACL 校验（只对这个系统目录允许固定 TrustedInstaller 例外）；逐级确认其现有父目录直到盘符根不允许非信任主体替换既有子目录。程序目录及二进制的严格保护不变。
+
+本地跨编译和目录遍历测试不能代替 Windows 真机上的 ACL、SCM 生命周期、标准用户自启及两次重启验收。

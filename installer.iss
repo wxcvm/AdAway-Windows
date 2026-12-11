@@ -56,7 +56,7 @@ Source: "dist-service-candidate\adblock-listener-restore-candidate.exe"; Flags: 
 ; (blocklist.txt / cosmetic.css), allowlist.txt, webserver.ini side files and
 ; any custom block image. Never overwrite those on an upgrade
 ; (onlyifdoesntexist), so updating keeps the certificate and the statistics.
-Source: "dist\*"; DestDir: "{app}"; Excludes: "resources\*"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "dist\*"; DestDir: "{app}"; Excludes: "resources\*,\webserver.ini,\webserver.ini.*.tmp"; Flags: recursesubdirs createallsubdirs ignoreversion
 Source: "dist\resources\*"; DestDir: "{app}\resources"; Excludes: "localhost-2410.*,localhost-leaf.*,*.dat,stats.json,update_cache.json,control_token.txt,ca_rotation.json,webserver.log,webserver.log.1,crash.log,allowlist.txt,blocklist.txt,cosmetic.css"; Flags: recursesubdirs createallsubdirs onlyifdoesntexist
 
 [Icons]

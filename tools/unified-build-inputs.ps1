@@ -34,6 +34,12 @@ function Get-UnifiedInputSnapshot {
             }
             if ($item.PSIsContainer) { $pending.Push($item.FullName); continue }
             $relative = 'dist/' + [IO.Path]::GetRelativePath($dist.FullName, $item.FullName).Replace('\','/')
+            # Runtime preferences live next to the EXE; the GUI atomically saves
+            # via webserver.ini.<pid>.tmp. Neither belongs to a distributable.
+            if ($relative -ieq 'dist/webserver.ini' -or
+                $relative -imatch '^dist/webserver[.]ini[.][^/]*[.]tmp$') {
+                throw "User preferences found in unified desktop staging: $relative"
+            }
             $files.Add($relative, (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256 -ErrorAction Stop).Hash)
             if ($relative -ieq 'dist/webserver.exe') { $hasDesktop = $true }
         }

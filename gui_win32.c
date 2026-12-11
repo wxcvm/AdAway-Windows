@@ -1807,36 +1807,69 @@ static int cert_trust_set(const char *cert_path, int enable) {
 #define RUN_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define RUN_VALUE L"ADBlockWebServer"
 
+enum run_owner { RUN_UNREADABLE, RUN_MISSING, RUN_FOREIGN, RUN_OWNED };
+
+static enum run_owner current_run_owner(HKEY key) {
+    wchar_t command[2048], exe[MAX_PATH];
+    DWORD bytes = sizeof(command), type = 0;
+    LONG e = RegQueryValueExW(key, RUN_VALUE, NULL, &type, (BYTE *)command, &bytes);
+    if (e == ERROR_FILE_NOT_FOUND) return RUN_MISSING;
+    if (e != ERROR_SUCCESS || type != REG_SZ || bytes < 2 * sizeof(wchar_t) ||
+        bytes > sizeof(command) || bytes % sizeof(wchar_t) != 0)
+        return RUN_UNREADABLE;
+    size_t n = bytes / sizeof(wchar_t);
+    if (command[n - 1] != L'\0' || wcslen(command) != n - 1)
+        return RUN_UNREADABLE;
+    DWORD length = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (!length || length >= MAX_PATH) return RUN_UNREADABLE;
+    int count = 0;
+    wchar_t **args = CommandLineToArgvW(command, &count);
+    enum run_owner result = RUN_UNREADABLE;
+    if (args && count > 0 && args[0][0] != L'\0')
+        result = _wcsicmp(args[0], exe) == 0 ? RUN_OWNED : RUN_FOREIGN;
+    if (args) LocalFree(args);
+    return result;
+}
+
 int win32_autostart_set(bool enable, const char *cmdline) {
     HKEY hk;
+    if (!enable) {
+        /* Old/side-by-side uninstallers must not remove another installation's
+           startup command, or recreate a missing Run key merely to remove it. */
+        LONG e = RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0,
+                               KEY_QUERY_VALUE | KEY_SET_VALUE, &hk);
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return 0;
+        if (e != ERROR_SUCCESS) return -1;
+        enum run_owner owner = current_run_owner(hk);
+        int rc = owner == RUN_UNREADABLE ? -1 : 0;
+        if (owner == RUN_OWNED) {
+            e = RegDeleteValueW(hk, RUN_VALUE);
+            if (e != ERROR_SUCCESS && e != ERROR_FILE_NOT_FOUND) rc = -1;
+        }
+        RegCloseKey(hk);
+        return rc;
+    }
     if (RegCreateKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, NULL, 0,
             KEY_SET_VALUE | KEY_QUERY_VALUE, NULL, &hk, NULL) != ERROR_SUCCESS) {
         return -1;
     }
-    int rc = 0;
-    if (enable) {
-        wchar_t wide[2048];
-        utf8_to_wide(cmdline, wide, sizeof(wide) / sizeof(wide[0]));
-        if (RegSetValueExW(hk, RUN_VALUE, 0, REG_SZ, (const BYTE *)wide,
-                (DWORD)((wcslen(wide) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) rc = -1;
-    } else {
-        if (RegDeleteValueW(hk, RUN_VALUE) != ERROR_SUCCESS &&
-            RegQueryValueExW(hk, RUN_VALUE, NULL, NULL, NULL, NULL) == ERROR_SUCCESS) {
-            rc = -1;
-        }
-    }
+    wchar_t wide[2048];
+    int rc = -1;
+    if (cmdline && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cmdline, -1,
+                                     wide, sizeof(wide)/sizeof(wide[0])) > 0 &&
+        RegSetValueExW(hk, RUN_VALUE, 0, REG_SZ, (const BYTE *)wide,
+                     (DWORD)((wcslen(wide) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS)
+        rc = 0;
     RegCloseKey(hk);
     return rc;
 }
 
 bool win32_autostart_installed(void) {
-    wchar_t command[2048], exe[MAX_PATH]; DWORD bytes=sizeof(command);
-    if (RegGetValueW(HKEY_CURRENT_USER,RUN_KEY,RUN_VALUE,RRF_RT_REG_SZ,NULL,command,&bytes)!=ERROR_SUCCESS)
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
         return false;
-    if (!GetModuleFileNameW(NULL,exe,MAX_PATH)) return false;
-    int count=0; wchar_t **arguments=CommandLineToArgvW(command,&count);
-    bool owned=arguments && count>0 && _wcsicmp(arguments[0],exe)==0;
-    if (arguments) LocalFree(arguments);
+    bool owned = current_run_owner(key) == RUN_OWNED;
+    RegCloseKey(key);
     return owned;
 }
 

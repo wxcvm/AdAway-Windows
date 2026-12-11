@@ -50,6 +50,8 @@ try {
 if ($Phase -eq 'FinalBundle') {
     . (Join-Path $PSScriptRoot 'unified-build-inputs.ps1')
     Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $PublisherCertificateSha256
+    . (Join-Path $PSScriptRoot 'unified-desktop-staging.ps1')
+    Assert-UnifiedDesktopStaging -Root $root
     $outer = Join-Path $root 'dist-unified-candidate/adblock-unified-candidate.exe'
     Write-Output "Signed outer SHA256: $((Get-FileHash -LiteralPath $outer -Algorithm SHA256).Hash)"
 }

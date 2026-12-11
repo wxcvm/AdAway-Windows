@@ -159,6 +159,8 @@ jobs:
           ./listener_startup_test.exe
           gcc -std=c11 -Wall -Wextra -Werror -pedantic listener_restore_config_test.c -lws2_32 -liphlpapi -ladvapi32 -o listener_restore_config_test.exe
           ./listener_restore_config_test.exe
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic tests/listener-restore-parent-test.c -o listener_restore_parent_test.exe
+          ./listener_restore_parent_test.exe
           gcc -std=c11 -Wall -Wextra -Werror -pedantic listener_restore_wait_test.c -lws2_32 -liphlpapi -ladvapi32 -o listener_restore_wait_test.exe
           ./listener_restore_wait_test.exe
           gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -static -fstack-protector-strong -Wl,--dynamicbase,--nxcompat,--high-entropy-va listener_restore_service_win32.c -lws2_32 -liphlpapi -ladvapi32 -lshell32 -o listener_restore_service_candidate.exe
@@ -169,6 +171,10 @@ jobs:
           ./core_contract_test.exe shared-contract/traffic_core_vectors.txt
           gcc -std=c11 -Wall -Wextra -Werror -pedantic shared-contract/rule_norm_test.c -o rule_norm_test.exe
           ./rule_norm_test.exe shared-contract/rule_vectors.txt
+
+      - name: Test reboot evidence attribution against simulated socket ownership
+        shell: pwsh
+        run: ./tools/test-listener-boot-owner.ps1
 
       - name: Test real listener restore SCM lifecycle on hosted Windows
         if: runner.environment == 'github-hosted'
@@ -1373,10 +1379,16 @@ jobs:
             throw 'listener restore candidate installer missing'
           }
 
+      - name: Verify actual unified desktop runtime and resources before packaging acceptance
+        shell: pwsh
+        run: |
+          & ./tools/test-unified-desktop-staging.ps1 -Dist (Resolve-Path 'dist').Path
+
       - name: Test unified build receipt with inert files
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          & ./tools/test-unified-input-preferences.ps1
           . ./tools/unified-build-inputs.ps1
           $root = Join-Path $env:RUNNER_TEMP ('unified-receipt-' + [Guid]::NewGuid().ToString('N'))
           $pin = 'a' * 64

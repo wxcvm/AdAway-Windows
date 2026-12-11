@@ -1,6 +1,7 @@
 #ifndef ADBLOCK_LISTENER_RESTORE_PATH_H
 #define ADBLOCK_LISTENER_RESTORE_PATH_H
 #include "listener_restore_config.h"
+#include "listener_restore_parent.h"
 #include <aclapi.h>
 #include <sddl.h>
 #include <shlobj.h>
@@ -28,7 +29,7 @@ static inline BOOL lr_trusted_principal(PSID sid,BOOL system_root) {
     return equal;
 }
 
-static inline DWORD lr_check_file(wchar_t *path,BOOL directory,BOOL system_root) {
+static inline DWORD lr_check_file(wchar_t *path,BOOL directory,BOOL system_root,DWORD write) {
     DWORD attrs=GetFileAttributesW(path);
     if (attrs==INVALID_FILE_ATTRIBUTES) return GetLastError();
     if ((attrs&FILE_ATTRIBUTE_REPARSE_POINT)
@@ -47,22 +48,38 @@ static inline DWORD lr_check_file(wchar_t *path,BOOL directory,BOOL system_root)
         if (header->AceType==ACCESS_DENIED_ACE_TYPE) continue;
         if (header->AceType!=ACCESS_ALLOWED_ACE_TYPE) { error=ERROR_ACCESS_DENIED; break; }
         ACCESS_ALLOWED_ACE *ace=(ACCESS_ALLOWED_ACE *)raw;
-        DWORD write=GENERIC_ALL|GENERIC_WRITE|DELETE|WRITE_DAC|WRITE_OWNER
-            |FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES|FILE_DELETE_CHILD;
         if ((ace->Mask&write) && !lr_trusted_principal((PSID)&ace->SidStart,system_root)) error=ERROR_ACCESS_DENIED;
     }
     LocalFree(sd);
     return error;
 }
 
+#define LR_FULL_WRITE_MASK (GENERIC_ALL|GENERIC_WRITE|DELETE|WRITE_DAC|WRITE_OWNER \
+    |FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES|FILE_DELETE_CHILD)
+#define LR_ANCESTOR_MASK (GENERIC_ALL|GENERIC_WRITE|DELETE|WRITE_DAC|WRITE_OWNER \
+    |FILE_DELETE_CHILD|FILE_WRITE_ATTRIBUTES)
+
 static inline DWORD protected_file(wchar_t *path,BOOL directory) {
-    return lr_check_file(path,directory,FALSE);
+    return lr_check_file(path,directory,FALSE,LR_FULL_WRITE_MASK);
 }
 
 static inline DWORD lr_install_root(wchar_t root[MAX_PATH]) {
     if (FAILED(SHGetFolderPathW(NULL,CSIDL_PROGRAM_FILES,NULL,SHGFP_TYPE_CURRENT,root)))
         return ERROR_PATH_NOT_FOUND;
-    return lr_check_file(root,TRUE,TRUE);
+    DWORD error=lr_check_file(root,TRUE,TRUE,LR_FULL_WRITE_MASK);
+    if (error) return error;
+    wchar_t parent[MAX_PATH];
+    if (wcslen(root)>=MAX_PATH) return ERROR_FILENAME_EXCED_RANGE;
+    wcscpy(parent,root);
+    for (;;) {
+        int step=lr_parent_step(parent);
+        if (step<0) return ERROR_INVALID_NAME;
+        if (!step) return NO_ERROR;
+        /* Sibling creation does not replace an existing protected child.
+         * The TrustedInstaller exception remains exclusive to Program Files. */
+        error=lr_check_file(parent,TRUE,FALSE,LR_ANCESTOR_MASK);
+        if (error) return error;
+    }
 }
 
 /* Use the machine's known Program Files location, not environment or INI.

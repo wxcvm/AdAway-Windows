@@ -80,6 +80,24 @@ try {
     Invoke-Setup @('--reconfigure','-',$ips[1],'18081','18444')
     Assert-Address $ips[1]
     Assert-Running "- $($ips[1]) 18081 18444"
+    # Simulate interruption after switching SCM to demand-start, then
+    # explicitly authorize the same validated tuple to repair boot mode.
+    Set-Service -Name $name -StartupType Manual
+    Stop-Service -Name $name
+    # With an unfinished binary replacement, the old authorization must stay
+    # manual/stopped. The file is owned by this disposable fixture.
+    $pending = Join-Path $dir 'listener_restore_service.previous.exe'
+    Copy-Item -LiteralPath $worker -Destination $pending -ErrorAction Stop
+    try {
+        Invoke-Setup @('--reconfigure','-',$ips[1],'18081','18444') $false
+        $unchanged = Get-CimInstance Win32_Service -Filter "Name='$name'"
+        if ($unchanged.StartMode -ne 'Manual' -or $unchanged.State -ne 'Stopped') {
+            throw 'Pending worker recovery changed the service'
+        }
+    } finally { Remove-Item -LiteralPath $pending -ErrorAction Stop }
+    Invoke-Setup @('--reconfigure','-',$ips[1],'18081','18444')
+    Assert-Running "- $($ips[1]) 18081 18444"
+    Assert-Address $ips[1]
     # Candidate maintenance is manual and confined to the protected directory.
     $stage = Join-Path $dir 'listener_restore_service.next.exe'
     $backup = Join-Path $dir 'listener_restore_service.previous.exe'

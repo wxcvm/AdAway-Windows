@@ -24,6 +24,8 @@
 
 两次 JSON 的 BootTime 必须不同；每次 ServiceState=Running、ServiceStartMode=Auto、WebserverElevated=false、SameInteractiveUser=true、HkcuAutostartPresent=true，授权 tuple 一致且每个已启用地址的 HTTP/HTTPS 新鲜 nonce 回执均通过。
 
+每个 HTTP/HTTPS 回执还要求在请求前后读取 TCP 监听表：授权地址与端口必须由同一 Webserver PID 明确监听，不能把别的进程或通配监听算作通过。PID 检查是两次快照，不证明开机自启的来源。
+
 还必须有人明确记录两次登录均没有自动 UAC，以及 AdGuard 实际请求通过。脚本不能证明安全桌面上未出现提示，也不验证 AdGuard 自身拦截效果。任何错误均为失败或未验收，不得用旧测试结果替代。
 
 ## 失败处理

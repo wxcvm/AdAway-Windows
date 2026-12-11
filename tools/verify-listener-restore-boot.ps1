@@ -7,6 +7,26 @@ param(
     [string]$CaFile
 )
 $ErrorActionPreference='Stop'
+# A valid application nonce proves the responding protocol, not which
+# process owns the endpoint. Inspect the actual listening tuple read-only.
+function Assert-ADBlockEndpointOwner {
+    param([Net.IPAddress]$Address,[int]$Port,[int]$ExpectedProcessId)
+    if ($ExpectedProcessId -le 0) { throw 'Missing expected Webserver PID.' }
+    $connections=@(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop)
+    $found=$false
+    foreach ($c in $connections) {
+        $local=[Net.IPAddress]::Parse([string]$c.LocalAddress)
+        $ownerId=[int]$c.OwningProcess
+        if ($ownerId -eq $ExpectedProcessId -and
+            ($local.Equals([Net.IPAddress]::Any) -or $local.Equals([Net.IPAddress]::IPv6Any))) {
+            throw "Webserver also has a wildcard listener on port $Port."
+        }
+        if (!$local.Equals($Address)) { continue }
+        if ($ownerId -ne $ExpectedProcessId) { throw "Listener for requested tuple is not owned by the expected Webserver." }
+        $found=$true
+    }
+    if (!$found) { throw 'Expected explicit Webserver listening endpoint was not found.' }
+}
 if (-not ('ADBlockBootEvidence' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -82,6 +102,8 @@ if ($CaFile) { $caArgs=@('--cacert',(Resolve-Path -LiteralPath $CaFile).Path) }
 $receipts=@()
 foreach ($ip in $addresses) {
     $parsed=[Net.IPAddress]::Parse($ip)
+    Assert-ADBlockEndpointOwner $parsed $http ([int]$server.ProcessId)
+    Assert-ADBlockEndpointOwner $parsed $https ([int]$server.ProcessId)
     $hostPart=if ($parsed.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetworkV6) { "[$ip]" } else { $ip }
     $nonce=[Guid]::NewGuid().ToString('N')
     $reply=& $curl --silent --show-error --fail --noproxy '*' --connect-timeout 3 --max-time 8 "http://$($hostPart):$http/adaway-listener-probe/$nonce"
@@ -94,7 +116,10 @@ foreach ($ip in $addresses) {
     if ($LASTEXITCODE -ne 0 -or ($reply -join '') -cne "adaway-listener:$nonce") {
         throw "Strict HTTPS receipt failed for $ip. Check the existing CA trust; this test will not import certificates."
     }
-    $receipts+= [pscustomobject]@{Address=$ip;HttpPort=$http;HttpsPort=$https;HttpReceipt=$true;HttpsReceipt=$true}
+    # Check again after the probes; a stop/rebind must not produce a pass.
+    Assert-ADBlockEndpointOwner $parsed $http ([int]$server.ProcessId)
+    Assert-ADBlockEndpointOwner $parsed $https ([int]$server.ProcessId)
+    $receipts+= [pscustomobject]@{Address=$ip;HttpPort=$http;HttpsPort=$https;HttpReceipt=$true;HttpsReceipt=$true;ListenerOwnerPid=[int]$server.ProcessId;OwnerObservedBeforeAndAfter=$true}
 }
 [pscustomobject]@{
     ObservedAt=(Get-Date).ToUniversalTime().ToString('o')
