@@ -14,10 +14,8 @@ static inline BOOL trusted_sid(PSID sid) {
         || IsWellKnownSid(sid,WinBuiltinAdministratorsSid);
 }
 
-/* Fail closed on unexpected writable principals or unsupported ACE types.
- * Inherit-only entries do not grant access to this object. */
-/* TrustedInstaller is allowed only on the system-owned Program Files root,
- * not as an exception to the installed application's strict policy. */
+/* TrustedInstaller remains a permitted writer only on Program Files.
+ * Its exact service SID also identifies a stock Windows volume root owner. */
 static inline BOOL lr_trusted_principal(PSID sid,BOOL system_root) {
     if (trusted_sid(sid)) return TRUE;
     if (!system_root) return FALSE;
@@ -40,18 +38,31 @@ static inline const wchar_t *lr_principal_label(PSID sid) {
     return L"other";
 }
 
-static inline DWORD lr_check_file(wchar_t *path,BOOL directory,BOOL system_root,DWORD write,
-        const wchar_t *scope) {
-    DWORD attrs=GetFileAttributesW(path);
-    if (attrs==INVALID_FILE_ATTRIBUTES) return GetLastError();
-    if ((attrs&FILE_ATTRIBUTE_REPARSE_POINT)
-            || (!!(attrs&FILE_ATTRIBUTE_DIRECTORY)!=!!directory))
-        return ERROR_ACCESS_DENIED;
-    PSID owner=NULL; PACL acl=NULL; PSECURITY_DESCRIPTOR sd=NULL;
-    DWORD error=GetNamedSecurityInfoW(path,SE_FILE_OBJECT,
-        OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,NULL,&acl,NULL,&sd);
-    if (error) return error;
-    if (!owner || !lr_trusted_principal(owner,system_root) || !acl) {
+#define LR_FULL_WRITE_MASK (GENERIC_ALL|GENERIC_WRITE|DELETE|WRITE_DAC|WRITE_OWNER \
+    |FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES|FILE_DELETE_CHILD)
+#define LR_ANCESTOR_MASK (GENERIC_ALL|GENERIC_WRITE|DELETE|WRITE_DAC|WRITE_OWNER \
+    |FILE_DELETE_CHILD|FILE_WRITE_ATTRIBUTES)
+
+enum lr_acl_site { LR_APP_PATH, LR_PROGRAM_FILES, LR_INSTALL_ANCESTOR };
+
+static inline BOOL lr_is_drive_root(const wchar_t *path) {
+    return path && ((path[0]>=L'A' && path[0]<=L'Z') || (path[0]>=L'a' && path[0]<=L'z'))
+        && path[1]==L':' && path[2]==L'\\' && path[3]==L'\0';
+}
+
+/* Check ownership separately from DACL grants. A Windows system volume can
+ * be owned by TrustedInstaller; no new affirmative write grant is trusted. */
+static inline DWORD lr_check_acl(const wchar_t *path,BOOL directory,enum lr_acl_site site,
+        PSID owner,PACL acl) {
+    BOOL program_files=site==LR_PROGRAM_FILES;
+    BOOL ancestor=site==LR_INSTALL_ANCESTOR;
+    BOOL volume_root=ancestor && directory && lr_is_drive_root(path);
+    const wchar_t *scope=program_files ? L"program-files"
+        : volume_root ? L"volume-root" : ancestor ? L"ancestor"
+        : directory ? L"app-directory" : L"app-file";
+    DWORD write=ancestor ? LR_ANCESTOR_MASK : LR_FULL_WRITE_MASK;
+    DWORD error=NO_ERROR;
+    if (!owner || !lr_trusted_principal(owner,program_files || volume_root) || !acl) {
         fwprintf(stderr,L"listener ACL stage=%ls reason=%ls role=%ls\n",scope,
             !acl ? L"no-dacl" : L"owner",lr_principal_label(owner));
         error=ERROR_ACCESS_DENIED;
@@ -68,30 +79,40 @@ static inline DWORD lr_check_file(wchar_t *path,BOOL directory,BOOL system_root,
             error=ERROR_ACCESS_DENIED; break;
         }
         ACCESS_ALLOWED_ACE *ace=(ACCESS_ALLOWED_ACE *)raw;
-        if ((ace->Mask&write) && !lr_trusted_principal((PSID)&ace->SidStart,system_root)) {
+        if ((ace->Mask&write) && !lr_trusted_principal((PSID)&ace->SidStart,program_files)) {
             fwprintf(stderr,L"listener ACL stage=%ls reason=write role=%ls mask=0x%08lx blocked=0x%08lx\n",
                 scope,lr_principal_label((PSID)&ace->SidStart),
                 (unsigned long)ace->Mask,(unsigned long)(ace->Mask&write));
             error=ERROR_ACCESS_DENIED;
         }
     }
-    LocalFree(sd);
     return error;
 }
 
-#define LR_FULL_WRITE_MASK (GENERIC_ALL|GENERIC_WRITE|DELETE|WRITE_DAC|WRITE_OWNER \
-    |FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES|FILE_DELETE_CHILD)
-#define LR_ANCESTOR_MASK (GENERIC_ALL|GENERIC_WRITE|DELETE|WRITE_DAC|WRITE_OWNER \
-    |FILE_DELETE_CHILD|FILE_WRITE_ATTRIBUTES)
+static inline DWORD lr_check_file(wchar_t *path,BOOL directory,enum lr_acl_site site) {
+    DWORD attrs=GetFileAttributesW(path);
+    if (attrs==INVALID_FILE_ATTRIBUTES) return GetLastError();
+    if ((attrs&FILE_ATTRIBUTE_REPARSE_POINT)
+            || (!!(attrs&FILE_ATTRIBUTE_DIRECTORY)!=!!directory))
+        return ERROR_ACCESS_DENIED;
+    PSID owner=NULL; PACL acl=NULL; PSECURITY_DESCRIPTOR sd=NULL;
+    DWORD error=GetNamedSecurityInfoW(path,SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,NULL,&acl,NULL,&sd);
+    if (!error) {
+        error=lr_check_acl(path,directory,site,owner,acl);
+        LocalFree(sd);
+    }
+    return error;
+}
 
 static inline DWORD protected_file(wchar_t *path,BOOL directory) {
-    return lr_check_file(path,directory,FALSE,LR_FULL_WRITE_MASK,directory ? L"app-directory" : L"app-file");
+    return lr_check_file(path,directory,LR_APP_PATH);
 }
 
 static inline DWORD lr_install_root(wchar_t root[MAX_PATH]) {
     if (FAILED(SHGetFolderPathW(NULL,CSIDL_PROGRAM_FILES,NULL,SHGFP_TYPE_CURRENT,root)))
         return ERROR_PATH_NOT_FOUND;
-    DWORD error=lr_check_file(root,TRUE,TRUE,LR_FULL_WRITE_MASK,L"program-files");
+    DWORD error=lr_check_file(root,TRUE,LR_PROGRAM_FILES);
     if (error) return error;
     wchar_t parent[MAX_PATH];
     if (wcslen(root)>=MAX_PATH) return ERROR_FILENAME_EXCED_RANGE;
@@ -101,8 +122,8 @@ static inline DWORD lr_install_root(wchar_t root[MAX_PATH]) {
         if (step<0) return ERROR_INVALID_NAME;
         if (!step) return NO_ERROR;
         /* Sibling creation does not replace an existing protected child.
-         * The TrustedInstaller exception remains exclusive to Program Files. */
-        error=lr_check_file(parent,TRUE,FALSE,LR_ANCESTOR_MASK,parent[3] ? L"ancestor" : L"volume-root");
+         * Every ancestor is still checked for write grants and reparse points. */
+        error=lr_check_file(parent,TRUE,LR_INSTALL_ANCESTOR);
         if (error) return error;
     }
 }
