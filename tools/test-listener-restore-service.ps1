@@ -18,9 +18,19 @@ foreach ($ip in $ips) {
     if (Get-NetIPAddress -IPAddress $ip -ErrorAction SilentlyContinue) { throw "Fixture address already present: $ip" }
     if ((Test-Path $receipt) -and ((Get-Item $receipt).GetValueNames() -contains $ip)) { throw "Fixture receipt already present: $ip" }
 }
-function Invoke-Setup([string[]] $Arguments, [bool] $Success = $true) {
-    $p = Start-Process -FilePath $setup -ArgumentList $Arguments -WorkingDirectory $env:SystemRoot -PassThru -Wait
-    if (($p.ExitCode -eq 0) -ne $Success) { throw "Unexpected setup exit $($p.ExitCode): $Arguments" }
+function Invoke-Setup([string[]] $Arguments, [bool] $Success = $true, [string] $ExpectedReason = '') {
+    $errFile = [IO.Path]::GetTempFileName()
+    try {
+        $p = Start-Process -FilePath $setup -ArgumentList $Arguments -WorkingDirectory $env:SystemRoot -RedirectStandardError $errFile -PassThru -Wait
+        $trace = [IO.File]::ReadAllText($errFile)
+        if ($trace) { Write-Host $trace.TrimEnd() }
+        if (($p.ExitCode -eq 0) -ne $Success) { throw "Unexpected setup exit $($p.ExitCode): $Arguments" }
+        if ($ExpectedReason -and -not $trace.Contains($ExpectedReason)) {
+            throw "Setup rejected for the wrong reason; expected: $ExpectedReason"
+        }
+    } finally {
+        [IO.File]::Delete($errFile)
+    }
 }
 function Assert-Running([string] $Expected) {
     $s = Get-CimInstance Win32_Service -Filter "Name='$name'"
@@ -51,7 +61,7 @@ try {
     $acl = Get-Acl -LiteralPath $worker
     $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)')
     Set-Acl -LiteralPath $worker -AclObject $acl
-    Invoke-Setup @('--install','-',$ips[0],'18080','18443') $false
+    Invoke-Setup @('--install','-',$ips[0],'18080','18443') $false 'listener ACL stage=app-file reason=write role=builtin-users'
     if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'Unsafe binary created a service' }
     Set-ProtectedAcl $worker $false
     Invoke-Setup @('--install','-',$ips[0],'18080','18443')

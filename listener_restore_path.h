@@ -29,7 +29,19 @@ static inline BOOL lr_trusted_principal(PSID sid,BOOL system_root) {
     return equal;
 }
 
-static inline DWORD lr_check_file(wchar_t *path,BOOL directory,BOOL system_root,DWORD write) {
+/* Diagnostics identify the failing policy without printing local paths, account
+ * names or machine-specific SIDs. They never contribute to authorization. */
+static inline const wchar_t *lr_principal_label(PSID sid) {
+    if (!sid) return L"none";
+    if (IsWellKnownSid(sid,WinBuiltinUsersSid)) return L"builtin-users";
+    if (IsWellKnownSid(sid,WinAuthenticatedUserSid)) return L"authenticated-users";
+    if (IsWellKnownSid(sid,WinWorldSid)) return L"everyone";
+    if (lr_trusted_principal(sid,TRUE) && !trusted_sid(sid)) return L"trusted-installer";
+    return L"other";
+}
+
+static inline DWORD lr_check_file(wchar_t *path,BOOL directory,BOOL system_root,DWORD write,
+        const wchar_t *scope) {
     DWORD attrs=GetFileAttributesW(path);
     if (attrs==INVALID_FILE_ATTRIBUTES) return GetLastError();
     if ((attrs&FILE_ATTRIBUTE_REPARSE_POINT)
@@ -39,16 +51,29 @@ static inline DWORD lr_check_file(wchar_t *path,BOOL directory,BOOL system_root,
     DWORD error=GetNamedSecurityInfoW(path,SE_FILE_OBJECT,
         OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,NULL,&acl,NULL,&sd);
     if (error) return error;
-    if (!owner || !lr_trusted_principal(owner,system_root) || !acl) error=ERROR_ACCESS_DENIED;
+    if (!owner || !lr_trusted_principal(owner,system_root) || !acl) {
+        fwprintf(stderr,L"listener ACL stage=%ls reason=%ls role=%ls\n",scope,
+            !acl ? L"no-dacl" : L"owner",lr_principal_label(owner));
+        error=ERROR_ACCESS_DENIED;
+    }
     for (DWORD i=0;!error && i<acl->AceCount;i++) {
         void *raw=NULL;
         if (!GetAce(acl,i,&raw)) { error=GetLastError(); break; }
         ACE_HEADER *header=(ACE_HEADER *)raw;
         if (header->AceFlags&INHERIT_ONLY_ACE) continue;
         if (header->AceType==ACCESS_DENIED_ACE_TYPE) continue;
-        if (header->AceType!=ACCESS_ALLOWED_ACE_TYPE) { error=ERROR_ACCESS_DENIED; break; }
+        if (header->AceType!=ACCESS_ALLOWED_ACE_TYPE) {
+            fwprintf(stderr,L"listener ACL stage=%ls reason=ace-type type=%u\n",scope,
+                (unsigned)header->AceType);
+            error=ERROR_ACCESS_DENIED; break;
+        }
         ACCESS_ALLOWED_ACE *ace=(ACCESS_ALLOWED_ACE *)raw;
-        if ((ace->Mask&write) && !lr_trusted_principal((PSID)&ace->SidStart,system_root)) error=ERROR_ACCESS_DENIED;
+        if ((ace->Mask&write) && !lr_trusted_principal((PSID)&ace->SidStart,system_root)) {
+            fwprintf(stderr,L"listener ACL stage=%ls reason=write role=%ls mask=0x%08lx blocked=0x%08lx\n",
+                scope,lr_principal_label((PSID)&ace->SidStart),
+                (unsigned long)ace->Mask,(unsigned long)(ace->Mask&write));
+            error=ERROR_ACCESS_DENIED;
+        }
     }
     LocalFree(sd);
     return error;
@@ -60,13 +85,13 @@ static inline DWORD lr_check_file(wchar_t *path,BOOL directory,BOOL system_root,
     |FILE_DELETE_CHILD|FILE_WRITE_ATTRIBUTES)
 
 static inline DWORD protected_file(wchar_t *path,BOOL directory) {
-    return lr_check_file(path,directory,FALSE,LR_FULL_WRITE_MASK);
+    return lr_check_file(path,directory,FALSE,LR_FULL_WRITE_MASK,directory ? L"app-directory" : L"app-file");
 }
 
 static inline DWORD lr_install_root(wchar_t root[MAX_PATH]) {
     if (FAILED(SHGetFolderPathW(NULL,CSIDL_PROGRAM_FILES,NULL,SHGFP_TYPE_CURRENT,root)))
         return ERROR_PATH_NOT_FOUND;
-    DWORD error=lr_check_file(root,TRUE,TRUE,LR_FULL_WRITE_MASK);
+    DWORD error=lr_check_file(root,TRUE,TRUE,LR_FULL_WRITE_MASK,L"program-files");
     if (error) return error;
     wchar_t parent[MAX_PATH];
     if (wcslen(root)>=MAX_PATH) return ERROR_FILENAME_EXCED_RANGE;
@@ -77,7 +102,7 @@ static inline DWORD lr_install_root(wchar_t root[MAX_PATH]) {
         if (!step) return NO_ERROR;
         /* Sibling creation does not replace an existing protected child.
          * The TrustedInstaller exception remains exclusive to Program Files. */
-        error=lr_check_file(parent,TRUE,FALSE,LR_ANCESTOR_MASK);
+        error=lr_check_file(parent,TRUE,FALSE,LR_ANCESTOR_MASK,parent[3] ? L"ancestor" : L"volume-root");
         if (error) return error;
     }
 }

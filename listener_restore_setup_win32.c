@@ -75,7 +75,11 @@ static DWORD install_service(const wchar_t *exe,const wchar_t *raw) {
     wchar_t command[MAX_PATH+4];
     if (swprintf(command,MAX_PATH+4,L"\"%ls\"",exe)<0) return ERROR_FILENAME_EXCED_RANGE;
     SC_HANDLE manager=OpenSCManagerW(NULL,NULL,SC_MANAGER_CREATE_SERVICE);
-    if (!manager) return GetLastError();
+    if (!manager) {
+        DWORD error=GetLastError();
+        fwprintf(stderr,L"listener install stage=scm-open error=%lu\n",(unsigned long)error);
+        return error;
+    }
     /* Register disabled initially; do not auto-start a partially configured
      * service if the machine restarts during installation. */
     SC_HANDLE service=CreateServiceW(manager,LR_SERVICE_NAME,L"ADBlock Listener Restore",
@@ -83,21 +87,28 @@ static DWORD install_service(const wchar_t *exe,const wchar_t *raw) {
         SERVICE_WIN32_OWN_PROCESS,SERVICE_DISABLED,SERVICE_ERROR_NORMAL,
         command,NULL,NULL,L"Tcpip\0",NULL,NULL);
     DWORD error=service ? NO_ERROR : GetLastError();
+    const wchar_t *stage=L"scm-create";
     if (service) {
+        stage=L"write-config";
         error=config_write(raw);
+        if (!error) stage=L"demand-start";
         if (!error && !ChangeServiceConfigW(service,SERVICE_NO_CHANGE,SERVICE_DEMAND_START,
                 SERVICE_NO_CHANGE,NULL,NULL,NULL,NULL,NULL,NULL,NULL)) error=GetLastError();
+        if (!error) stage=L"start-worker";
         if (!error && !StartServiceW(service,0,NULL)) error=GetLastError();
+        if (!error) stage=L"wait-running";
         if (!error) error=service_wait(service,SERVICE_RUNNING,45000);
+        if (!error) stage=L"auto-start";
         if (!error && !ChangeServiceConfigW(service,SERVICE_NO_CHANGE,SERVICE_AUTO_START,
                 SERVICE_NO_CHANGE,NULL,NULL,NULL,NULL,NULL,NULL,NULL)) error=GetLastError();
         if (error) {
+            fwprintf(stderr,L"listener install stage=%ls error=%lu\n",stage,(unsigned long)error);
             DWORD rollback=stop_service(service);
             if (!rollback && !DeleteService(service)) rollback=GetLastError();
             if (rollback) error=MA_CLEANUP_FAILED;
         }
         CloseServiceHandle(service);
-    }
+    } else fwprintf(stderr,L"listener install stage=%ls error=%lu\n",stage,(unsigned long)error);
     CloseServiceHandle(manager);
     return error;
 }
@@ -342,6 +353,7 @@ int wmain(int argc,wchar_t **argv) {
     }
     wchar_t dir[MAX_PATH],exe[MAX_PATH];
     DWORD error=get_paths(dir,exe);
+    if (error) fwprintf(stderr,L"listener preflight stage=protected-paths error=%lu\n",(unsigned long)error);
     if (!error && interactive) {
         wchar_t prompt[512];
         swprintf(prompt,512,L"确认授权 ADBlock 开机恢复以下地址及端口？\r\n\r\n%ls\r\n\r\n"
@@ -351,7 +363,10 @@ int wmain(int argc,wchar_t **argv) {
     }
     if (!error) {
         HANDLE lock=lifecycle_lock(dir);
-        if (lock==INVALID_HANDLE_VALUE) error=GetLastError();
+        if (lock==INVALID_HANDLE_VALUE) {
+            error=GetLastError();
+            fwprintf(stderr,L"listener preflight stage=lifecycle-lock error=%lu\n",(unsigned long)error);
+        }
         else {
             /* An interrupted binary replacement must be recovered before
              * authorizing a tuple or promoting that worker to automatic. */
