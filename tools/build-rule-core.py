@@ -176,6 +176,54 @@ static void block_set_load(const char *resource_dir) {
     logs = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(logs)
     source = logs.prepare_logs(source)
+    # Parse arguments before the singleton guard, but defer resource/CA
+    # initialization until a real server has acquired its normal guard.
+    # Registry-only commands do not own a server or its control token.
+    def autostart_hook(old, new):
+        nonlocal source
+        if source.count(old) != 1:
+            raise ValueError("autostart command hook changed: " + old[:80])
+        source = source.replace(old, new, 1)
+    autostart_hook('    setup_resources_dir(&s, rpath);\n    return s;',
+                   '''    int path_length=snprintf(s.resource_dir,sizeof(s.resource_dir),"%s",rpath);
+    if (path_length<0 || (size_t)path_length>=sizeof(s.resource_dir)) {
+        s_cli_error="Resource directory path too long"; return s;
+    }
+    s.init=true;
+    return s;''')
+    parse_block = '''    struct settings s = parse_cli_parameters(argc, argv);
+    if (!s.init) {
+        LOG_FATAL("Bad parameters.%s%s", s_cli_error != NULL ? " " : "",
+                  s_cli_error != NULL ? s_cli_error : "");
+        return EXIT_FAILURE;
+    }
+'''
+    autostart_hook(parse_block, '''    if (!s.autostart) {
+        char resource_path[PATH_MAX];
+        memcpy(resource_path,s.resource_dir,sizeof(resource_path));
+        s.init=false;
+        if (!setup_resources_dir(&s,resource_path)) return EXIT_FAILURE;
+    }
+''')
+    autostart_hook('#ifdef _WIN32\n    /*\n     * Single instance.',
+                   parse_block+'#ifdef _WIN32\n    /*\n     * Single instance.')
+    autostart_hook('    wchar_t exe_path[MAX_PATH];\n    DWORD exe_len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);',
+                   '''    HANDLE single=NULL;
+    if (!s.autostart) {
+    wchar_t exe_path[MAX_PATH];
+    DWORD exe_len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);''')
+    autostart_hook('    HANDLE single = CreateMutexW(NULL, FALSE, global_name);',
+                   '    single = CreateMutexW(NULL, FALSE, global_name);')
+    autostart_hook('        LOG_WARN("Unable to obtain per-install singleton; launching UI anyway.");\n    }\n#endif',
+                   '        LOG_WARN("Unable to obtain per-install singleton; launching UI anyway.");\n    }\n    }\n#endif')
+    autostart_hook('    if (control_token_init(s.resource_dir))\n        LOG_INFO("control: token written to resources/control_token.txt");\n    else\n        LOG_WARN("control: could not write resources/control_token.txt - "\n                 "dashboard /control calls will be refused");',
+                   '''    if (!s.autostart) {
+        if (control_token_init(s.resource_dir))
+            LOG_INFO("control: token written to resources/control_token.txt");
+        else
+            LOG_WARN("control: could not write resources/control_token.txt - "
+                     "dashboard /control calls will be refused");
+    }''')
     # Shared listener lifetime policy, applied after listener/log overlays.
     def listener_hook(old, new):
         nonlocal source

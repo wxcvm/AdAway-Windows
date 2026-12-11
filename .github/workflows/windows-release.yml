@@ -5,7 +5,7 @@ on:
   # an explicit publish/win11-webserver-vX.Y ref matching the pinned TAG.
   workflow_dispatch:
   pull_request:
-    branches: [ main, feat/dns-aaaa-diagnostics-v1, feat/dns-tcp-diagnostics-v1, feat/typed-rule-provenance-v1, feat/traffic-mode-foundation, feat/core-contract-v1, feat/rule-loader-atomic-v1 ]
+    branches: [ main, feat/dns-aaaa-diagnostics-v1, feat/dns-tcp-diagnostics-v1, feat/typed-rule-provenance-v1, feat/traffic-mode-foundation, feat/core-contract-v1, feat/rule-loader-atomic-v1, test/listener-restore-autostart-integration-20261210 ]
   push:
     tags: ['progress-win-*']
     branches: [ main, 'preview/release-*', 'publish/win11-webserver-v*' ]
@@ -157,10 +157,29 @@ jobs:
           ./listener_pair_test.exe
           gcc -std=c11 -Wall -Wextra -Werror -pedantic listener_startup_test.c -lws2_32 -liphlpapi -ladvapi32 -lshell32 -o listener_startup_test.exe
           ./listener_startup_test.exe
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic listener_restore_config_test.c -lws2_32 -liphlpapi -ladvapi32 -o listener_restore_config_test.exe
+          ./listener_restore_config_test.exe
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic tests/listener-restore-parent-test.c -o listener_restore_parent_test.exe
+          ./listener_restore_parent_test.exe
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic listener_restore_wait_test.c -lws2_32 -liphlpapi -ladvapi32 -o listener_restore_wait_test.exe
+          ./listener_restore_wait_test.exe
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -static -fstack-protector-strong -Wl,--dynamicbase,--nxcompat,--high-entropy-va listener_restore_service_win32.c -lws2_32 -liphlpapi -ladvapi32 -lshell32 -o listener_restore_service_candidate.exe
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -static -municode -fstack-protector-strong -Wl,--dynamicbase,--nxcompat,--high-entropy-va listener_restore_setup_win32.c -lws2_32 -liphlpapi -ladvapi32 -lshell32 -luser32 -o listener_restore_setup_candidate.exe
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -static -municode -fstack-protector-strong -Wl,--dynamicbase,--nxcompat,--high-entropy-va listener_restore_install_acl_win32.c -lws2_32 -liphlpapi -ladvapi32 -lshell32 -o listener_restore_install_acl_candidate.exe
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic -static listener_restore_unprivileged_test.c -lws2_32 -liphlpapi -ladvapi32 -lshell32 -o listener_restore_unprivileged_test.exe
           gcc -std=c11 -Wall -Wextra -Werror -pedantic shared-contract/traffic_core_contract_test.c -o core_contract_test.exe
           ./core_contract_test.exe shared-contract/traffic_core_vectors.txt
           gcc -std=c11 -Wall -Wextra -Werror -pedantic shared-contract/rule_norm_test.c -o rule_norm_test.exe
           ./rule_norm_test.exe shared-contract/rule_vectors.txt
+
+      - name: Test reboot evidence attribution against simulated socket ownership
+        shell: pwsh
+        run: ./tools/test-listener-boot-owner.ps1
+
+      - name: Test real listener restore SCM lifecycle on hosted Windows
+        if: runner.environment == 'github-hosted'
+        shell: pwsh
+        run: ./tools/test-listener-restore-service.ps1
 
       - name: Test isolated dual-stack forwarding and cancellation recovery
         shell: msys2 {0}
@@ -617,7 +636,7 @@ jobs:
       - name: Build strict HTTPS arrival client using the pinned OpenSSL
         shell: msys2 {0}
         run: |
-          gcc -std=c11 -Wall -Wextra -Werror -pedantic -I.openssl-build/install/include \
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic -DADBLOCK_TEST_EXPLICIT_CA -I.openssl-build/install/include \
             listener_arrival_win32.c listener_tls_win32.c listener_arrival_win32_test.c traffic_observer_win32.c \
             .openssl-build/install/lib/libssl.a .openssl-build/install/lib/libcrypto.a \
             -lws2_32 -liphlpapi -ladvapi32 -lbcrypt -lcrypt32 -o listener-arrival-probe.exe
@@ -1089,6 +1108,115 @@ jobs:
           if ($exists2) { throw "autostart key still present after uninstall" }
           Write-Output "autostart uninstalled OK"
 
+      - name: Autostart registry commands do not prepare listener addresses
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'dist\webserver.exe').Path
+          $ini = Join-Path (Split-Path -Parent $exe) 'webserver.ini'
+          $hadIni = Test-Path -LiteralPath $ini
+          $savedIni = if ($hadIni) { [IO.File]::ReadAllBytes($ini) } else { $null }
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          function Read-AutostartEntry {
+            $item = Get-ItemProperty -LiteralPath $runKey
+            $property = $item.PSObject.Properties['ADBlockWebServer']
+            if ($null -ne $property) { return $property.Value }
+          }
+          if ($null -ne (Read-AutostartEntry)) {
+            throw 'Previous autostart test did not clean up its entry'
+          }
+          # A missing TEST-NET address is outside managed creation policy.
+          # A regression must report address preparation failure, not create
+          # an address or open a UAC dialog on the CI runner.
+          if (Get-NetIPAddress -IPAddress '192.0.2.123' -ErrorAction SilentlyContinue) {
+            throw 'Unexpected local TEST-NET fixture address'
+          }
+          $res = Join-Path $env:RUNNER_TEMP ('autostart-registry-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $res | Out-Null
+          try {
+            Set-Content -LiteralPath $ini -Encoding ascii -Value @(
+              'listen_ipv4=192.0.2.123', 'listen_ipv6=', 'listener_auto_create=1',
+              'http_port=18082', 'https_port=18445'
+            )
+            foreach ($mode in @('--install-autostart','--uninstall-autostart')) {
+              $log = Join-Path $res 'webserver.log'
+              if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log }
+              $p = Start-Process -FilePath $exe -ArgumentList @('--resources',('"' + $res + '"'),'--no-gui',$mode) -PassThru
+              if (!$p.WaitForExit(15000)) { $p.Kill(); throw "Timed out: $mode" }
+              if ($p.ExitCode -ne 0) { throw "$mode exited $($p.ExitCode)" }
+              $lines = Get-Content -LiteralPath $log -Raw
+              if ($lines -notmatch 'Loaded webserver.ini settings' -or $lines -notmatch 'Autostart .* OK') {
+                throw "Did not observe real registration path: $mode"
+              }
+              if ($lines -match 'Managed listener preparation failed|Address auto-creation failed') {
+                throw "Registry-only command attempted address restoration: $mode"
+              }
+              $entry = Read-AutostartEntry
+              if ($mode -eq '--install-autostart') {
+                if (!$entry -or $entry -notmatch '--minimized' -or $entry -match '--(http-port|https-port|stats-port|bind|listen-ipv[46])') {
+                  throw 'Autostart entry must use saved listener settings'
+                }
+              } elseif ($null -ne $entry) {
+                throw 'Autostart entry was not removed'
+              }
+            }
+          } finally {
+            if ($hadIni) { [IO.File]::WriteAllBytes($ini,$savedIni) }
+            else { Remove-Item -LiteralPath $ini -ErrorAction SilentlyContinue }
+            Remove-ItemProperty -Path $runKey -Name ADBlockWebServer -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $res -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Autostart commands preserve active server and control token
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'dist\webserver.exe').Path
+          $res = Join-Path $env:RUNNER_TEMP ('autostart-active-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $res | Out-Null
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          function Read-Startup {
+            $p = (Get-ItemProperty -LiteralPath $runKey).PSObject.Properties['ADBlockWebServer']
+            if ($null -ne $p) { return $p.Value }
+          }
+          if ($null -ne (Read-Startup)) { throw 'Previous registry test left an entry' }
+          $server = $null
+          try {
+            $args = @('--resources',('"' + $res + '"'),'--listen-ipv4','127.0.0.1','--listen-ipv6','-','--http-port','18082','--https-port','18445','--stats-port','18686','--no-gui')
+            $server = Start-Process -FilePath $exe -ArgumentList $args -PassThru
+            $token = Join-Path $res 'control_token.txt'
+            $deadline = (Get-Date).AddSeconds(25)
+            do {
+              if ($server.HasExited) { throw "Server exited: $($server.ExitCode)" }
+              $ready = $false
+              if (Test-Path -LiteralPath $token) {
+                try {
+                  $reply = Invoke-WebRequest -Uri 'http://127.0.0.1:18686/internal-stats' -TimeoutSec 2 -NoProxy
+                  $ready = $reply.StatusCode -eq 200
+                } catch {}
+              }
+              if (!$ready) { Start-Sleep -Milliseconds 200 }
+            } until ($ready -or (Get-Date) -ge $deadline)
+            if (!$ready) { throw 'Server did not become ready' }
+            $before = (Get-FileHash -LiteralPath $token -Algorithm SHA256).Hash
+            foreach ($mode in @('--install-autostart','--uninstall-autostart')) {
+              $proc = Start-Process -FilePath $exe -ArgumentList @('--resources',('"' + $res + '"'),$mode) -PassThru
+              if (!$proc.WaitForExit(15000)) { $proc.Kill(); throw "Timed out: $mode" }
+              if ($proc.ExitCode -ne 0) { throw "$mode exited $($proc.ExitCode)" }
+              $entry = Read-Startup
+              if ($mode -eq '--install-autostart') {
+                if (!$entry -or $entry -notmatch '--minimized') { throw 'Running server prevented registration' }
+              } elseif ($null -ne $entry) { throw 'Running server prevented unregistration' }
+              if ($server.HasExited) { throw 'Registry command stopped active server' }
+              if ((Get-FileHash -LiteralPath $token -Algorithm SHA256).Hash -ne $before) { throw 'Registry command changed active server token' }
+              if ((Invoke-WebRequest -Uri 'http://127.0.0.1:18686/internal-stats' -TimeoutSec 3 -NoProxy).StatusCode -ne 200) { throw 'Active server stopped serving requests' }
+            }
+          } finally {
+            if ($null -ne $server -and !$server.HasExited) { $server.Kill(); $server.WaitForExit() }
+            if ($null -ne (Read-Startup)) { Remove-ItemProperty -LiteralPath $runKey -Name ADBlockWebServer }
+            Remove-Item -LiteralPath $res -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Code-sign webserver.exe (when signing secrets are configured)
         shell: msys2 {0}
         env:
@@ -1244,10 +1372,203 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'installer build failed' }
           }
           Get-ChildItem dist-installer
+          # Compile only; the privileged candidate is intentionally not a release asset.
+          & $compiler installer-listener-restore.iss
+          if ($LASTEXITCODE -ne 0) { throw 'listener restore candidate installer build failed' }
+          if (-not (Test-Path 'dist-service-candidate/adblock-listener-restore-candidate.exe')) {
+            throw 'listener restore candidate installer missing'
+          }
+
+      - name: Verify actual unified desktop runtime and resources before packaging acceptance
+        shell: pwsh
+        run: |
+          & ./tools/test-unified-desktop-staging.ps1 -Dist (Resolve-Path 'dist').Path
+
+      - name: Test unified build receipt with inert files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./tools/test-unified-input-preferences.ps1
+          . ./tools/unified-build-inputs.ps1
+          $root = Join-Path $env:RUNNER_TEMP ('unified-receipt-' + [Guid]::NewGuid().ToString('N'))
+          $pin = 'a' * 64
+          $paths = @('installer.iss','listener_restore_service_candidate.exe','listener_restore_setup_candidate.exe','listener_restore_install_acl_candidate.exe','dist-service-candidate/adblock-listener-restore-candidate.exe','dist/webserver.exe','dist/resources/nested/demo.dat')
+          function Expect-ReceiptRefusal([string]$Message) {
+            $rejected = $false
+            try { Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $pin }
+            catch {
+              if ($_.Exception.Message -notlike "$Message*") { throw }
+              $rejected = $true
+            }
+            if (!$rejected) { throw "Expected receipt refusal: $Message" }
+          }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          try {
+            foreach ($relative in $paths) {
+              $file = Join-Path $root $relative
+              New-Item -ItemType Directory -Path (Split-Path -Parent $file) -Force | Out-Null
+              Set-Content -LiteralPath $file -Value $relative -Encoding utf8
+            }
+            New-Item -ItemType Directory -Path (Join-Path $root 'dist-unified-candidate') | Out-Null
+            $receipt = Join-Path $root 'dist-unified-candidate/build-inputs.json'
+            Expect-ReceiptRefusal 'Missing unified build input receipt'
+            $snapshot = Get-UnifiedInputSnapshot -Root $root
+            $record = [ordered]@{schema=2; publisherCertificateSha256=$pin; inputs=$snapshot}
+            $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding utf8
+            Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $pin
+            foreach ($relative in $paths) {
+              $file = Join-Path $root $relative
+              Set-Content -LiteralPath $file -Value 'different build input' -Encoding utf8
+              Expect-ReceiptRefusal 'Unified build input changed:'
+              Set-Content -LiteralPath $file -Value $relative -Encoding utf8
+              Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $pin
+            }
+            $added = Join-Path $root 'dist/resources/nested/unlisted.bin'
+            Set-Content -LiteralPath $added -Value 'not in receipt' -Encoding utf8
+            Expect-ReceiptRefusal 'Unified build input set changed'
+            Remove-Item -LiteralPath $added
+            Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $pin
+            $removed = Join-Path $root 'dist/resources/nested/demo.dat'
+            Remove-Item -LiteralPath $removed
+            Expect-ReceiptRefusal 'Unified build input set changed'
+            Set-Content -LiteralPath $removed -Value 'dist/resources/nested/demo.dat' -Encoding utf8
+            Read-UnifiedBuildReceipt -Root $root -PublisherCertificateSha256 $pin
+            $record.schema = 1
+            $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding utf8
+            Expect-ReceiptRefusal 'Invalid unified build input receipt'
+            $record.schema = 2
+            $record.publisherCertificateSha256 = 'b' * 64
+            $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding utf8
+            Expect-ReceiptRefusal 'Invalid unified build input receipt'
+            $record.publisherCertificateSha256 = $pin
+            $record.inputs.Remove('installer.iss')
+            $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding utf8
+            Expect-ReceiptRefusal 'Unified build input set changed'
+            Write-Host 'Unified build receipt accepts unchanged inputs and rejects missing, changed or mixed inputs'
+          } finally {
+            Remove-Item -LiteralPath $root -Recurse -Force
+          }
+
+      - name: Reject untrusted unified installer signing inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $check = (Resolve-Path 'tools/check-unified-installer-signing.ps1').Path
+          $invalidPin = '0' * 64
+          foreach ($phase in @('ServicePayload','FinalBundle')) {
+            $rejected = $false
+            try {
+              & $check -Phase $phase -PublisherCertificateSha256 $invalidPin
+            } catch {
+              if ($_.Exception.Message -notmatch '^Unified installer (signing rejected|publisher mismatch): listener_restore_service_candidate\.exe') {
+                throw
+              }
+              $rejected = $true
+              Write-Host "Expected refusal ($phase): $($_.Exception.Message)"
+            }
+            if (!$rejected) { throw "Untrusted signing input was accepted ($phase)" }
+          }
+          $empty = Join-Path $env:RUNNER_TEMP ('unified-signing-empty-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $empty | Out-Null
+          try {
+            $missing = $false
+            try {
+              & $check -Phase ServicePayload -PublisherCertificateSha256 $invalidPin -BuildRoot $empty
+            } catch {
+              if ($_.Exception.Message -notmatch '^Missing unified installer signing input: listener_restore_service_candidate\.exe') { throw }
+              $missing = $true
+            }
+            if (!$missing) { throw 'Missing signing input was accepted' }
+          } finally {
+            Remove-Item -LiteralPath $empty -Recurse -Force
+          }
+          Write-Host 'Unified installer refused untrusted and missing signing inputs; ordinary desktop policy unchanged'
+
+      - name: Compile isolated unified installer syntax fixture (never execute or publish)
+        if: runner.environment == 'github-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'feat/unified-installer-restore-20261210' || github.event.pull_request.head.ref == 'integration/adblock-windows-reviewed-20261211')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compiler = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          $ordinary = 'dist-installer/adblock-webserver-setup.exe'
+          $payload = 'dist-service-candidate/adblock-listener-restore-candidate.exe'
+          $candidate = 'dist-unified-candidate/adblock-unified-candidate.exe'
+          $before = (Get-FileHash -LiteralPath $ordinary -Algorithm SHA256).Hash
+          $hash = (Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash
+          if (Test-Path -LiteralPath 'dist-unified-candidate') { throw 'Unexpected unified output directory' }
+          # This is a compiler-only negative-trust fixture, not the supported
+          # signed build target. Never execute or upload the resulting EXE.
+          try {
+            & $compiler '/DUnifiedRestoreBundle=1' "/DUnifiedRestorePayloadSha256=$hash" installer.iss
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $candidate -PathType Leaf)) {
+              throw 'Unified syntax fixture failed to compile'
+            }
+            if ((Get-FileHash -LiteralPath $ordinary -Algorithm SHA256).Hash -ne $before) {
+              throw 'Unified build changed the ordinary installer'
+            }
+          } finally {
+            Remove-Item -LiteralPath 'dist-unified-candidate' -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          if (Test-Path -LiteralPath 'dist-unified-candidate') { throw 'Compile-only fixture output was not removed' }
+
+      - name: Test actual listener restore installer and uninstall on hosted Windows
+        if: runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          $compiler = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          & $compiler /DListenerRestoreCIFixture=1 installer-listener-restore.iss
+          if ($LASTEXITCODE -ne 0) { throw 'listener restore CI fixture build failed' }
+          try {
+            ./tools/test-listener-restore-installer.ps1
+          } finally {
+            Remove-Item 'dist-service-candidate/adblock-listener-restore-ci-fixture.exe' -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Test production identity in-place upgrade and preserved data
         shell: pwsh
-        run: ./tools/test-inplace-install.ps1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+          if ($env:GITHUB_EVENT_NAME -ne 'pull_request' -or
+              $event.pull_request.head.repo.full_name -ne $env:GITHUB_REPOSITORY -or
+              $event.pull_request.head.ref -notin @('feat/unified-installer-restore-20261210', 'integration/adblock-windows-reviewed-20261211') -or
+              $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            ./tools/test-inplace-install.ps1
+            return
+          }
+          # Exercise the real outer installer but embed only non-executable
+          # text. No unsigned service payload may execute in this test.
+          $compiler = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          $source = 'installer-unified-runtime-fixture.iss'
+          $inputDir = 'unified-runtime-fixture-input'
+          $outputDir = 'dist-unified-runtime-fixture'
+          foreach ($path in @($source,$inputDir,$outputDir)) {
+            if (Test-Path -LiteralPath $path) { throw "Unexpected fixture path: $path" }
+          }
+          try {
+            New-Item -ItemType Directory -Path $inputDir | Out-Null
+            $payload = Join-Path $inputDir 'adblock-listener-restore-candidate.exe'
+            [IO.File]::WriteAllText((Join-Path (Get-Location) $payload),'INERT CI TEST DATA - NOT AN EXECUTABLE')
+            $hash = (Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash
+            $iss = Get-Content -LiteralPath 'installer.iss' -Raw
+            $old = 'Source: "dist-service-candidate\adblock-listener-restore-candidate.exe"; Flags: dontcopy'
+            if (!$iss.Contains($old) -or !$iss.Contains('OutputDir=dist-unified-candidate')) {
+              throw 'Unified fixture source anchors changed'
+            }
+            $iss = $iss.Replace($old,'Source: "unified-runtime-fixture-input\adblock-listener-restore-candidate.exe"; Flags: dontcopy').Replace('OutputDir=dist-unified-candidate','OutputDir=dist-unified-runtime-fixture')
+            Set-Content -LiteralPath $source -Value $iss -Encoding utf8BOM
+            & $compiler '/DUnifiedRestoreBundle=1' "/DUnifiedRestorePayloadSha256=$hash" $source
+            $fixture = Join-Path $outputDir 'adblock-unified-candidate.exe'
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $fixture -PathType Leaf)) {
+              throw 'Inert unified runtime fixture failed to compile'
+            }
+            ./tools/test-inplace-install.ps1 -UnifiedFixture $fixture
+          } finally {
+            foreach ($path in @($source,$inputDir,$outputDir)) {
+              if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+            }
+          }
+
 
       - name: Smoke-test installed preview executable with real GUI
         if: env.ADBLOCK_PREVIEW_BUILD == '1'
@@ -1383,6 +1704,50 @@ jobs:
             adblock-webserver-win64.zip
             dist-installer/adblock-preview-user-x64.exe
             dist-installer/adblock-preview-machine-x64.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      # This package is not a release or an automatic update. Publish only
+      # a test artifact for the same-repository PR, after every preceding test
+      # (including actual installation, standard-user receipts and uninstall)
+      # succeeds. Never include the silent CI fixture or private key material.
+      - name: Prepare listener restore manual acceptance package
+        if: success() && runner.environment == 'github-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'feat/listener-restore-service-96' || github.event.pull_request.head.ref == 'test/listener-restore-autostart-integration-20261210')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = 'listener-restore-acceptance'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $files = @(
+            'dist-service-candidate/adblock-listener-restore-candidate.exe',
+            'adblock-webserver-win64.zip',
+            'tools/verify-listener-restore-boot.ps1',
+            'docs/listener-restore-reboot-acceptance.md'
+          )
+          foreach ($file in $files) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing acceptance file: $file" }
+            Copy-Item -LiteralPath $file -Destination $out
+          }
+          $info = [ordered]@{
+            purpose = 'MANUAL TEST ONLY - not an official release or update'
+            commit = (git rev-parse HEAD)
+            pull_request_head = "${{ github.event.pull_request.head.sha }}"
+            run_id = $env:GITHUB_RUN_ID
+            signature_status = (Get-AuthenticodeSignature -LiteralPath (Join-Path $out 'adblock-listener-restore-candidate.exe')).Status.ToString()
+            reboot_verified = $false
+            adguard_verified = $false
+          }
+          $info | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'BUILD-INFO.json') -Encoding utf8
+          Get-ChildItem -LiteralPath $out -File | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+
+      - name: Upload listener restore manual acceptance package (PR only)
+        if: success() && runner.environment == 'github-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'feat/listener-restore-service-96' || github.event.pull_request.head.ref == 'test/listener-restore-autostart-integration-20261210')
+        uses: actions/upload-artifact@v4
+        with:
+          name: listener-restore-manual-acceptance
+          path: listener-restore-acceptance/
           if-no-files-found: error
           retention-days: 14
 

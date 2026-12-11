@@ -14,8 +14,16 @@ DisableProgramGroupPage=yes
 ; could not be changed (only /VERYSILENT skips it now).
 DisableDirPage=no
 UsePreviousAppDir=yes
+#ifdef UnifiedRestoreBundle
+#ifndef UnifiedRestorePayloadSha256
+#error UnifiedRestoreBundle requires a verified payload SHA-256
+#endif
+OutputDir=dist-unified-candidate
+OutputBaseFilename=adblock-unified-candidate
+#else
 OutputDir=dist-installer
 OutputBaseFilename=adblock-webserver-setup
+#endif
 Compression=lzma2
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
@@ -35,13 +43,20 @@ Name: "chinese"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务:"
 Name: "autostart"; Description: "开机自动启动"; GroupDescription: "附加任务:"; Flags: unchecked
 
+#ifdef UnifiedRestoreBundle
+Name: "restoreexport"; Description: "另存恢复服务安装器（手动确认授权，不自动运行）"; GroupDescription: "附加任务:"; Flags: unchecked; Check: OfferRestoreExport
+#endif
+
 [Files]
+#ifdef UnifiedRestoreBundle
+Source: "dist-service-candidate\adblock-listener-restore-candidate.exe"; Flags: dontcopy
+#endif
 ; Program files are always replaced, but the resources folder is USER DATA:
 ; it holds the CA (.crt/.key), statistics (*.dat), the exported rule files
 ; (blocklist.txt / cosmetic.css), allowlist.txt, webserver.ini side files and
 ; any custom block image. Never overwrite those on an upgrade
 ; (onlyifdoesntexist), so updating keeps the certificate and the statistics.
-Source: "dist\*"; DestDir: "{app}"; Excludes: "resources\*"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "dist\*"; DestDir: "{app}"; Excludes: "resources\*,\webserver.ini,\webserver.ini.*.tmp"; Flags: recursesubdirs createallsubdirs ignoreversion
 Source: "dist\resources\*"; DestDir: "{app}\resources"; Excludes: "localhost-2410.*,localhost-leaf.*,*.dat,stats.json,update_cache.json,control_token.txt,ca_rotation.json,webserver.log,webserver.log.1,crash.log,allowlist.txt,blocklist.txt,cosmetic.css"; Flags: recursesubdirs createallsubdirs onlyifdoesntexist
 
 [Icons]
@@ -91,3 +106,46 @@ begin
     only locked files in the selected upgrade destination. }
   Result := True;
 end;
+
+
+#ifdef UnifiedRestoreBundle
+{ A development-only single-download bundle. Export is not execution.
+  The existing normal and silent upgrade paths remain unchanged. }
+function OfferRestoreExport(): Boolean;
+begin
+  Result := not WizardSilent and
+    not RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\ADBlockListenerRestore');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Target, Payload: String;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  if WizardSilent then
+    Exit;
+  if not OfferRestoreExport() then
+    Exit;
+  if not WizardIsTaskSelected('restoreexport') then
+    Exit;
+  Target := 'adblock-listener-restore-candidate.exe';
+  if not GetSaveFileName('另存恢复服务安装器', Target,
+    ExpandConstant('{userdocs}'), 'EXE (*.exe)|*.exe', 'exe') then
+    Exit;
+  try
+    ExtractTemporaryFile('adblock-listener-restore-candidate.exe');
+    Payload := ExpandConstant('{tmp}\adblock-listener-restore-candidate.exe');
+    if CompareText(GetSHA256OfFile(Payload), '{#UnifiedRestorePayloadSha256}') <> 0 then
+      RaiseException('内置服务组件校验失败。');
+    if not FileCopy(Payload, Target, True) then
+      RaiseException('无法保存服务安装器（不会覆盖已有文件）。');
+    if CompareText(GetSHA256OfFile(Target), '{#UnifiedRestorePayloadSha256}') <> 0 then
+      RaiseException('已保存文件校验失败，请勿运行。');
+    MsgBox('服务安装器已另存，尚未安装或授权。请核对可信发布者签名后，手动打开并确认授权。', mbInformation, MB_OK);
+  except
+    Log('Optional service payload export did not complete.');
+    MsgBox('普通 ADBlock 升级已完成，但服务安装器另存未完成。请勿运行未通过校验的文件。', mbError, MB_OK);
+  end;
+end;
+#endif

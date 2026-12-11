@@ -1,4 +1,5 @@
 # Runs only on the disposable CI runner. Never invoked on the user's host.
+param([string]$UnifiedFixture)
 $ErrorActionPreference='Stop'
 $base=Join-Path $env:RUNNER_TEMP 'ADBlockProductionUpgrade'
 $exe=Join-Path $base 'webserver.exe'
@@ -13,9 +14,29 @@ $installer=(Resolve-Path 'dist-installer/adblock-webserver-setup.exe').Path
 function Stop-TestInstallation {
     Get-Process -Name webserver -ErrorAction SilentlyContinue | Where-Object Path -eq $exe | Stop-Process -Force
 }
+$rounds = @(1,2)
+if ($UnifiedFixture) {
+    if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+        throw 'Unified runtime fixture is restricted to the disposable hosted CI runner'
+    }
+    $UnifiedFixture = (Resolve-Path -LiteralPath $UnifiedFixture).Path
+    if (Get-Service -Name ADBlockListenerRestore -ErrorAction SilentlyContinue) {
+        throw 'Expected service cleanup before unified silent upgrade test'
+    }
+    $rounds += 3
+}
 try {
-    foreach ($iteration in @(1,2)) {
-        $install=Start-Process -WindowStyle Hidden -FilePath $installer -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER',"/DIR=$base") -PassThru
+    foreach ($iteration in $rounds) {
+        $targetInstaller = $installer
+        $installerArgs = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER',"/DIR=$base")
+        if ($iteration -eq 3) {
+            $targetInstaller = $UnifiedFixture
+            # Even an explicitly requested export task must never execute
+            # in silent mode. The embedded fixture is inert text, not code.
+            $installerArgs += '/TASKS=restoreexport'
+            $installerArgs += "/LOG=$(Join-Path $env:RUNNER_TEMP 'adblock-unified-silent.log')"
+        }
+        $install=Start-Process -WindowStyle Hidden -FilePath $targetInstaller -ArgumentList $installerArgs -PassThru
         if (!$install.WaitForExit(90000)) { Stop-Process -Id $install.Id -Force; throw 'Installer did not exit within 90 seconds' }
         if ($install.ExitCode -ne 0) { throw "In-place install $iteration failed: $($install.ExitCode)" }
         $stats=$null;$deadline=(Get-Date).AddSeconds(20)
@@ -32,6 +53,19 @@ try {
         $ca=Join-Path $resources 'localhost-2410.key'
         if ($iteration -eq 1) { $caBefore=(Get-FileHash $ca -Algorithm SHA256).Hash }
         elseif ((Get-FileHash $ca -Algorithm SHA256).Hash -ne $caBefore) { throw 'Upgrade replaced the user CA key' }
+        if ($iteration -eq 3) {
+            if (Get-Service -Name ADBlockListenerRestore -ErrorAction SilentlyContinue) {
+                throw 'Silent unified upgrade registered a service'
+            }
+            $log=Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'adblock-unified-silent.log') -Raw
+            if ($log -match 'Optional service payload export|Extracting temporary file:.*adblock-listener-restore-candidate\.exe') {
+                throw 'Silent unified upgrade entered the optional export path'
+            }
+            if (Get-ChildItem -LiteralPath $base -Filter 'adblock-listener-restore-candidate.exe' -Recurse -File) {
+                throw 'Silent unified upgrade copied the service payload into the installed application'
+            }
+            Write-Output 'Inert unified silent upgrade preserved the existing AppId, settings, resources and CA; no service or export'
+        }
         Stop-TestInstallation
     }
 } finally { Stop-TestInstallation }
