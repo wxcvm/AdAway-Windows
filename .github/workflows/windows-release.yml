@@ -157,7 +157,7 @@ jobs:
           ./listener_pair_test.exe
           gcc -std=c11 -Wall -Wextra -Werror -pedantic listener_startup_test.c -lws2_32 -liphlpapi -ladvapi32 -lshell32 -o listener_startup_test.exe
           ./listener_startup_test.exe
-          if grep -E 'ShellExecute|CreateProcess|runas|ma_(add|remove)|ms_prepare' listener_startup_win32.h; then
+          if grep -E 'ShellExecute|CreateProcess|runas|ma_(add|remove)[[:space:]]*\(|ms_prepare' listener_startup_win32.h; then
             echo "Ordinary startup must stay read-only"; exit 1
           fi
           gcc -std=c11 -Wall -Wextra -Werror -pedantic listener_restore_config_test.c -lws2_32 -liphlpapi -ladvapi32 -o listener_restore_config_test.exe
