@@ -1,5 +1,9 @@
 # Preview changes
 
+## Ordinary startup without elevation
+- Launch and sign-in no longer ask for administrator privileges to create missing listener addresses. Existing pairs are probed; already authorized restore services remain supported. This desktop update does not install a service.
+- Missing required addresses stop **all** configured response sockets. Open Settings to create a temporary address explicitly and restart, or choose loopback and update the client configuration. The tray reports the stopped state.
+
 ## Unreleased — AdGuard managed-listener endpoint diagnostics
 - Count imported non-DNS remote endpoints that exactly match the **started** IPv4/IPv6 listener address, including a managed IPv6 ULA such as `fd6b:2a91:84f0::2`, alongside numeric loopback endpoints. Count each event once even when both rules match.
 - Show an explicit address-match hint on imported TCP/other-protocol event details; preserve independent source totals and avoid adding imported events to the local HTTP ranking or block-rate numerator.

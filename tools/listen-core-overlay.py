@@ -10,6 +10,7 @@ def prepare_listener(source):
 #include "managed_listener_address_win32.h"
 #include "listener_pair.h"
 #include "listener_startup_win32.h"
+#include "listener_prepare_win32.h"
 int main(int argc, char *argv[]) {
     int startup_action = ms_cli(argc, argv);
     if (startup_action >= 0) return startup_action;
@@ -77,7 +78,8 @@ int main(int argc, char *argv[]) {
         args.bind_ip = s.listeners.explicit_pair ? s.listeners.ipv4 : s.bind_ip;
         args.bind_ipv6 = s.listeners.ipv6;
         args.explicit_pair = s.listeners.explicit_pair != 0;
-        args.auto_create = s.auto_create;''', 2)
+        args.auto_create = s.auto_create;
+        args.restore_service_missing = address_start_error==ERROR_SERVICE_DOES_NOT_EXIST;''', 2)
     hook('''        snprintf(cmd, sizeof(cmd), "\\"%s\\" --resources \\"%s\\" --http-port %d --https-port %d "
                  "--stats-port %d --minimized",
                  exe, s.resource_dir, s.http_port, s.https_port, s.stats_port);''',
@@ -104,8 +106,10 @@ int main(int argc, char *argv[]) {
         for (int i=0;i<4;i++) if (response[i]) response[i]->is_closing=1;
         mg_mgr_poll(&mgr,0);
         for (int i=0;i<s_listener_count;i++) if (strncmp(s_listeners[i].name,"mgmt",4)) s_listeners[i].bound=false;
-        if (address_start_error) snprintf(startup_warning,sizeof(startup_warning),
-            "Address auto-creation failed (%lu). Response listeners stopped. Retry in Settings.",(unsigned long)address_start_error);
+        if (address_start_error==ERROR_SERVICE_DOES_NOT_EXIST) snprintf(startup_warning,sizeof(startup_warning),
+            "Listener address missing; restore service not installed. Response listeners stopped. Check Settings.");
+        else if (address_start_error) snprintf(startup_warning,sizeof(startup_warning),
+            "Listener preparation failed (%lu). Response listeners stopped. Check Settings.",(unsigned long)address_start_error);
         else snprintf(startup_warning,sizeof(startup_warning),
             "Required listener %s failed: port already in use, address unavailable, or insufficient permissions. All response listeners stopped; check Settings.",failed_url);
         LOG_WARN("%s",startup_warning);
