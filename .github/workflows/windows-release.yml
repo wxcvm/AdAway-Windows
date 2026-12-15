@@ -157,6 +157,9 @@ jobs:
           ./listener_pair_test.exe
           gcc -std=c11 -Wall -Wextra -Werror -pedantic listener_startup_test.c -lws2_32 -liphlpapi -ladvapi32 -lshell32 -o listener_startup_test.exe
           ./listener_startup_test.exe
+          if grep -E 'ShellExecute|CreateProcess|runas|ma_(add|remove)[[:space:]]*\(|ms_prepare' listener_startup_win32.h; then
+            echo "Ordinary startup must stay read-only"; exit 1
+          fi
           gcc -std=c11 -Wall -Wextra -Werror -pedantic listener_restore_config_test.c -lws2_32 -liphlpapi -ladvapi32 -o listener_restore_config_test.exe
           ./listener_restore_config_test.exe
           gcc -std=c11 -Wall -Wextra -Werror -pedantic tests/listener-restore-parent-test.c -o listener_restore_parent_test.exe
@@ -1485,7 +1488,7 @@ jobs:
           Write-Host 'Unified installer refused untrusted and missing signing inputs; ordinary desktop policy unchanged'
 
       - name: Compile isolated unified installer syntax fixture (never execute or publish)
-        if: runner.environment == 'github-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'feat/unified-installer-restore-20261210' || github.event.pull_request.head.ref == 'integration/adblock-windows-reviewed-20261211')
+        if: runner.environment == 'github-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'feat/unified-installer-restore-20261210' || github.event.pull_request.head.ref == 'integration/adblock-windows-reviewed-20261211' || github.event.pull_request.head.ref == 'fix/ordinary-startup-20261213')
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1531,7 +1534,7 @@ jobs:
           $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
           if ($env:GITHUB_EVENT_NAME -ne 'pull_request' -or
               $event.pull_request.head.repo.full_name -ne $env:GITHUB_REPOSITORY -or
-              $event.pull_request.head.ref -notin @('feat/unified-installer-restore-20261210', 'integration/adblock-windows-reviewed-20261211') -or
+              $event.pull_request.head.ref -notin @('feat/unified-installer-restore-20261210', 'integration/adblock-windows-reviewed-20261211', 'fix/ordinary-startup-20261213') -or
               $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
             ./tools/test-inplace-install.ps1
             return
@@ -1712,7 +1715,7 @@ jobs:
       # (including actual installation, standard-user receipts and uninstall)
       # succeeds. Never include the silent CI fixture or private key material.
       - name: Prepare listener restore manual acceptance package
-        if: success() && runner.environment == 'github-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'feat/listener-restore-service-96' || github.event.pull_request.head.ref == 'test/listener-restore-autostart-integration-20261210')
+        if: success() && runner.environment == 'github-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'feat/listener-restore-service-96' || github.event.pull_request.head.ref == 'test/listener-restore-autostart-integration-20261210' || github.event.pull_request.head.ref == 'fix/ordinary-startup-20261213')
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1743,7 +1746,7 @@ jobs:
           } | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
 
       - name: Upload listener restore manual acceptance package (PR only)
-        if: success() && runner.environment == 'github-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'feat/listener-restore-service-96' || github.event.pull_request.head.ref == 'test/listener-restore-autostart-integration-20261210')
+        if: success() && runner.environment == 'github-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'feat/listener-restore-service-96' || github.event.pull_request.head.ref == 'test/listener-restore-autostart-integration-20261210' || github.event.pull_request.head.ref == 'fix/ordinary-startup-20261213')
         uses: actions/upload-artifact@v4
         with:
           name: listener-restore-manual-acceptance

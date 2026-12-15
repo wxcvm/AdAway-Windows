@@ -44,7 +44,32 @@ try {
     $ini=Join-Path $fixture 'webserver.ini'
     $settings="http_port=30080`nhttps_port=30443`nstats_port=30686`nlisten_ipv4=$ip4`nlisten_ipv6=$ip6`nlistener_auto_create=1`n"
     Set-Content -LiteralPath $ini -Value $settings -Encoding ascii
+    Add-Content -LiteralPath $ini -Value "[settings]`nautomatic_update=0" -Encoding ascii
+    # Reproduce the HKCU Run command, not just a no-GUI invocation.
+    $script:server=Start-Process -FilePath $serverExe -ArgumentList @('--resources',"`"$(Join-Path $fixture 'resources')`"",'--minimized') -PassThru
+    $deadline=(Get-Date).AddSeconds(20)
+    do {
+        if ($server.HasExited) { throw 'Minimized startup lost the repair UI' }
+        $status=Get-NetTCPConnection -LocalPort 30686 -State Listen -ErrorAction SilentlyContinue |
+            Where-Object OwningProcess -eq $server.Id
+        if ($status) { break }
+        Start-Sleep -Milliseconds 200
+    } while ((Get-Date) -lt $deadline)
+    if (!$status) { throw 'Management listener not available for repair' }
+    Absent $ip4;Absent $ip6
+    Stop-Server
     foreach ($attempt in @(1,2)) {
+        # Even a runner with administrator rights must not mutate the host
+        # from regular startup, including a legacy auto-create preference.
+        Start-Server
+        if (!$server.WaitForExit(15000) -or $server.ExitCode -eq 0) { throw 'Missing pair did not fail closed' }
+        Stop-Server;Absent $ip4;Absent $ip6
+        if (!(Select-String -LiteralPath (Join-Path $fixture 'resources/webserver.log') -SimpleMatch 'restore service not installed' -Quiet)) {
+            throw 'No actionable missing-service diagnosis'
+        }
+        if ((Helper @('--ensure-listener-addresses',$ip4,$ip6,'30080','30443')) -ne 0) {
+            throw 'Explicit dual-stack preparation failed'
+        }
         Start-Server;Ready $ip4;Ready $ip6;Stop-Server
         foreach ($ip in @($ip4,$ip6)) {
             $row=Get-NetIPAddress -IPAddress $ip -ErrorAction Stop
@@ -66,7 +91,7 @@ try {
         if (!$server.WaitForExit(15000) -or $server.ExitCode -eq 0) { throw 'IPv6 conflict was silently downgraded to IPv4-only' }
         Stop-Server
     } finally { $occupied.Stop() }
-    Write-Output 'Actual INI to startup: independent IPv4/IPv6, auto-create, recreation after alias removal, disabled option, second-family rollback and no partial startup passed'
+    Write-Output 'Actual INI to startup: independent IPv4/IPv6, read-only launch, explicit preparation after alias removal, disabled option, second-family rollback and no partial startup passed'
 } finally {
     Stop-Server
     foreach ($ip in @($ip4,$ip6)) {

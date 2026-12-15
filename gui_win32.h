@@ -27,7 +27,8 @@ struct adblock_gui_args {
     bool bind_all;              /* legacy listen mode */
     const char *bind_ipv6;      /* independent IPv6 when explicit_pair */
     bool explicit_pair;
-    bool auto_create;          /* explicit opt-in, UAC only if missing */
+    bool auto_create;          /* wait for pre-authorized service only */
+    bool restore_service_missing; /* a required address was absent, too */
     bool start_minimized;       /* show only the tray icon (autostart) */
     bool owns_server;           /* true when this process runs the server thread */
     const char *startup_warning;/* non-null when the server could not bind */

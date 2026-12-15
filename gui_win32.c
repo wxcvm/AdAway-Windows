@@ -2714,6 +2714,7 @@ static UINT g_show_dashboard_msg;
 
 static NOTIFYICONDATAW g_nid;
 static bool g_tray_initialized = false;
+static bool g_listener_start_failed;
 
 static UINT g_taskbar_created = 0;   /* "TaskbarCreated" */
 static bool g_tray_ok = false;
@@ -2733,7 +2734,9 @@ static bool tray_add(HWND hwnd) {
         g_nid.hIcon = (ti != NULL) ? ti : LoadIconW(NULL, IDI_APPLICATION);
     }
     char host[68]; listener_display_host(host);
-    swprintf(g_nid.szTip, 128, L"ADBlock 拦截服务器 - http://%hs:%d", host, g_http_port);
+    if (g_listener_start_failed)
+        swprintf(g_nid.szTip,128,L"ADBlock 响应监听未启动 · 请检查设置中的地址和端口");
+    else swprintf(g_nid.szTip, 128, L"ADBlock 拦截服务器 - http://%hs:%d", host, g_http_port);
     BOOL ok = Shell_NotifyIconW(NIM_ADD, &g_nid);
     g_tray_ok = (ok == TRUE);
     g_tray_initialized = g_tray_ok;
@@ -2834,7 +2837,7 @@ static const struct ctl_desc g_clayout[] = {
     { IDC_CREATE_IPV6,618,140,110,26,L"BUTTON",L"创建 IPv6…",BS_PUSHBUTTON },
     { IDC_REMOVE_IPV6,738,140,110,26,L"BUTTON",L"移除托管…",BS_PUSHBUTTON },
     { IDC_BIND_CHK,860,140,130,26,L"BUTTON",L"所有网卡",BS_PUSHBUTTON },
-    { IDC_AUTO_CREATE,218,176,275,24,L"BUTTON",L"启动时恢复缺失地址",BS_AUTOCHECKBOX },
+    { IDC_AUTO_CREATE,218,176,275,24,L"BUTTON",L"启动时等待已授权的恢复服务",BS_AUTOCHECKBOX },
     { IDC_RESTORE_STATUS,500,174,130,28,L"BUTTON",L"开机恢复服务…",BS_PUSHBUTTON },
     { IDC_CHECK_LISTEN,738,70,110,26,L"BUTTON",L"检测冲突",BS_PUSHBUTTON },
     { IDC_LOOP_PAIR,860,70,130,26,L"BUTTON",L"仅本机（推荐）",BS_PUSHBUTTON },
@@ -3805,7 +3808,7 @@ static void restore_service_dialog(HWND hwnd) {
     const wchar_t *summary=L"服务配置或状态读取失败。";
     if (input) summary=L"当前地址不适合托管恢复（例如所有网卡或公网 IP）。";
     else if (error==ERROR_SERVICE_DOES_NOT_EXIST)
-        summary=L"未安装独立恢复服务；旧模式可能在开机时请求管理员权限。";
+        summary=L"未安装恢复服务。启动不会请求管理员权限。地址缺失时，请手动创建并保存重启，或改用本机回环地址。";
     else if (!error && !lr_matches(&authorized,&requested.pair,http,https))
         summary=L"服务授权与当前设置不一致，需要管理员重新授权；不能视为已启用。";
     else if (!error && state.dwCurrentState==SERVICE_RUNNING)
@@ -3864,7 +3867,7 @@ static bool listener_validate(HWND hwnd, bool explicit_check) {
     snprintf(requested.ipv6,sizeof(requested.ipv6),"%s",ip6);
     bool service_match=!restore_error && lr_matches(&authorized,&requested,http,https);
     const wchar_t *restore_hint=service_match ? L"由已授权恢复服务处理；需核对实际监听。"
-        : restore_error==ERROR_SERVICE_DOES_NOT_EXIST ? L"旧模式启动时请求授权创建。"
+        : restore_error==ERROR_SERVICE_DOES_NOT_EXIST ? L"未安装恢复服务，请手动创建该地址或改用本机回环。"
         : L"恢复服务配置或状态异常；不会自动提权。";
     wchar_t report[800]=L""; bool valid=true;
     const char *targets[2]={ip,ip6};
@@ -4918,8 +4921,12 @@ static LRESULT CALLBACK gui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         theme_apply(g_dark);
         apply_window_chrome(hwnd, g_dark);
         g_sn = (struct snapshot *)calloc(1, sizeof(struct snapshot));
-        if (args->startup_warning != NULL && args->startup_warning[0] != '\0')
-            swprintf(g_status, 4096, L"%hs", args->startup_warning);
+        g_listener_start_failed=args->startup_warning && *args->startup_warning;
+        if (g_listener_start_failed) {
+            if (args->restore_service_missing)
+                swprintf(g_status,4096,L"监听地址缺失，未安装恢复服务。请在设置中创建地址或改用本机回环，然后保存并重启。");
+            else swprintf(g_status,4096,L"%hs",args->startup_warning);
+        }
         HINSTANCE hinst = GetModuleHandleW(NULL);
         HICON app_icon = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON,
                                            0, 0, LR_DEFAULTSIZE | LR_SHARED);
