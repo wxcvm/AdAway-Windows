@@ -31,8 +31,8 @@ jobs:
           d=$(mktemp -d)
           gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -UNDEBUG -static adguard_home_plan.c adguard_home_plan_test.c -o "$d/adguard-home-plan-test.exe"
           objdump -p "$d/adguard-home-plan-test.exe" | sed -n 's/.*DLL Name: *//p' | tr '[:upper:]' '[:lower:]' | sort -u > "$d/imports.txt"
-          printf '%s\n' kernel32.dll msvcrt.dll > "$d/expected.txt"
-          diff -u "$d/expected.txt" "$d/imports.txt"
+          cat "$d/imports.txt"
+          test "$(cat "$d/imports.txt")" = "$(printf '%s\n' kernel32.dll msvcrt.dll)"
           sha256sum "$d/adguard-home-plan-test.exe"
           "$d/adguard-home-plan-test.exe" | tee "$d/results.txt"
           grep -F '128 live report and adapter states' "$d/results.txt"
