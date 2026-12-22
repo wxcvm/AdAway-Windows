@@ -1,0 +1,38 @@
+name: AdAway Windows unit diagnostics
+on:
+  push:
+    branches: [verify/adaway-windows-d79d55b]
+    paths: ['.github/workflows/windows-unit-smoke.yml']
+permissions:
+  contents: read
+jobs:
+  native-unit:
+    if: github.repository == 'wxcvm/AdAway-Windows'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: d79d55b376de0ba9c40a7b8593236a0d050bd71d
+          persist-credentials: false
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e
+        with:
+          msystem: MINGW64
+          update: false
+          cache: false
+          install: git mingw-w64-x86_64-gcc
+      - name: Compile and run isolated report fixtures
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = d79d55b376de0ba9c40a7b8593236a0d050bd71d
+          test "$(git rev-parse 'HEAD^{tree}')" = f1f7ed2b6231b33dc354a156669ea4dea72a6d1b
+          d=$(mktemp -d)
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -UNDEBUG -static adguard_home_plan.c adguard_home_plan_test.c -o "$d/adguard-home-plan-test.exe"
+          objdump -p "$d/adguard-home-plan-test.exe" | sed -n 's/.*DLL Name: *//p' | tr '[:upper:]' '[:lower:]' | sort -u > "$d/imports.txt"
+          printf '%s\n' kernel32.dll msvcrt.dll > "$d/expected.txt"
+          diff -u "$d/expected.txt" "$d/imports.txt"
+          sha256sum "$d/adguard-home-plan-test.exe"
+          "$d/adguard-home-plan-test.exe" | tee "$d/results.txt"
+          grep -F '128 live report and adapter states' "$d/results.txt"
