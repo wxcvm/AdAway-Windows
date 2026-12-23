@@ -1756,6 +1756,28 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Verify and archive stable repair setup (never publish)
+        if: success() && runner.environment == 'github-hosted' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/test/windows-stable-repair-installer' && env.ADBLOCK_PREVIEW_BUILD == '0'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = 'dist-installer/adblock-webserver-setup.exe'
+          if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw 'Stable setup missing' }
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Wrong candidate source' }
+          New-Item -ItemType Directory -Path stable-repair-candidate | Out-Null
+          Copy-Item -LiteralPath $file -Destination stable-repair-candidate
+          ($env:GITHUB_SHA + " stable-mode non-published build") | Set-Content stable-repair-candidate/BUILD.txt -Encoding ascii
+          ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant() + '  adblock-webserver-setup.exe') | Set-Content stable-repair-candidate/SHA256SUMS.txt -Encoding ascii
+          (Get-AuthenticodeSignature -LiteralPath $file).Status.ToString() | Set-Content stable-repair-candidate/AUTHENTICODE.txt -Encoding ascii
+
+      - name: Upload stable repair setup without publication
+        if: success() && runner.environment == 'github-hosted' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/test/windows-stable-repair-installer' && env.ADBLOCK_PREVIEW_BUILD == '0'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: adblock-stable-repair-installer
+          path: stable-repair-candidate/
+          if-no-files-found: error
+
       - name: Publish Windows Release (ZIP and installer; unsigned when configured)
         if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/publish/win11-webserver-v'))
         shell: bash
