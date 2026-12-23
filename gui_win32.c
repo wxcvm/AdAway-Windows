@@ -11,7 +11,6 @@
 #define UNICODE
 #define _UNICODE
 #include <winsock2.h>
-#include <ws2tcpip.h>
 #include <ws2ipdef.h> /* netioapi declarations must exist before iphlpapi's include guard is set. */
 #include "update_win32.h"
 #include <windows.h>
@@ -159,6 +158,13 @@ static void utf8_to_wide(const char *src, wchar_t *dst, size_t n) {
 #define QLOG_PULL_BUF (192 * 1024)
 /* Top blocked hosts shown on the ranking page. The server sends at most 20. */
 #define GUI_TOP_MAX 20
+
+/* One socket the server reported through /internal-stats. */
+struct listener_info {
+    wchar_t name[20];
+    wchar_t addr[96];
+    int bound, ipv6, loopback;
+};
 
 struct histogram {
     long long requests;
@@ -1586,46 +1592,63 @@ static long long cert_days_left(const char *cert_path) {
 }
 
 /*
- * Pick a preferred IPv4 on an active LAN adapter for a read-only suggestion.
- * A fixed listener address must match that adapter exactly; a private address
- * assigned to the software loopback by the restore helper is not LAN evidence.
+ * Best non-loopback IPv4 for the LAN hint; returns 0 on success.
+ *
+ * Audit item 65: the old code returned the first address of the first adapter
+ * in the list, which on a normal Windows machine is often a Hyper-V/WSL/VirtualBox
+ * "vEthernet" adapter (172.x) or an APIPA 169.254.x.x left behind by a network
+ * that is no longer reachable - the hint then pointed at an address nobody can
+ * reach from the phone. Private ranges of real adapters win, APIPA and known
+ * virtual adapter names are skipped, and only if nothing matches does the first
+ * usable address win.
  */
-static int find_verified_lan_ipv4(const char *required, char *out, size_t n) {
-    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
-                        GAA_FLAG_SKIP_DNS_SERVER;
+static int lan_ip_score(const IP_ADAPTER_ADDRESSES *a, const SOCKADDR_IN *sin) {
+    unsigned long h = ntohl(sin->sin_addr.s_addr);
+    if ((h & 0xFFFF0000UL) == 0xA9FE0000UL) return -1;        /* 169.254/16 APIPA */
+    /* a->Description is a wide string (PWSTR), so the name list is wide too. */
+    const wchar_t *desc = a->Description != NULL ? a->Description : L"";
+    const wchar_t *names[] = { L"Hyper-V", L"WSL", L"VirtualBox", L"VMware",
+                               L"Loopback", L"Bluetooth", L"TAP-", L"WireGuard",
+                               L"Tailscale", L"ZeroTier" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (wcsstr(desc, names[i]) != NULL) return -1;
+    }
+    if ((h & 0xFF000000UL) == 0x0A000000UL) return 3;          /* 10/8 */
+    if ((h & 0xFFF00000UL) == 0xAC100000UL) return 3;          /* 172.16/12 */
+    if ((h & 0xFFFF0000UL) == 0xC0A80000UL) return 3;          /* 192.168/16 */
+    return 1;                                                  /* public/other */
+}
+
+static int first_lan_ip(char *out, size_t n) {
     ULONG buflen = 0;
-    if (GetAdaptersAddresses(AF_INET, flags, NULL, NULL, &buflen) != ERROR_BUFFER_OVERFLOW ||
-        !buflen || !out || n < 16) return -1;
+    if (GetAdaptersAddresses(AF_INET,
+            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+            NULL, NULL, &buflen) != ERROR_BUFFER_OVERFLOW || buflen == 0) return -1;
     PIP_ADAPTER_ADDRESSES buf = (PIP_ADAPTER_ADDRESSES)malloc(buflen);
     if (!buf) return -1;
-    ULONG rc = GetAdaptersAddresses(AF_INET, flags, NULL, buf, &buflen);
+    ULONG rc = GetAdaptersAddresses(AF_INET,
+            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+            NULL, buf, &buflen);
     if (rc != NO_ERROR) { free(buf); return -1; }
-    int result = -1;
-    for (PIP_ADAPTER_ADDRESSES a = buf; a && result != 0; a = a->Next) {
-        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-        const wchar_t *desc = a->Description ? a->Description : L"";
-        const wchar_t *names[] = {L"Hyper-V", L"WSL", L"VirtualBox", L"VMware",
-                                 L"Loopback", L"Bluetooth", L"TAP-", L"WireGuard",
-                                 L"Tailscale", L"ZeroTier"};
-        bool virtual_adapter = false;
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
-            if (wcsstr(desc, names[i])) { virtual_adapter = true; break; }
-        if (virtual_adapter) continue;
+    int best_score = -1;
+    for (PIP_ADAPTER_ADDRESSES a = buf; a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp) continue;
         for (PIP_ADAPTER_UNICAST_ADDRESS u = a->FirstUnicastAddress; u; u = u->Next) {
-            const SOCKADDR_IN *sin = (const SOCKADDR_IN *)u->Address.lpSockaddr;
-            if (!sin || u->Address.iSockaddrLength < (int)sizeof(*sin) ||
-                sin->sin_family != AF_INET || u->DadState != IpDadStatePreferred) continue;
-            char candidate[16];
-            if (!inet_ntop(AF_INET, &sin->sin_addr, candidate, sizeof(candidate)) ||
-                !adguard_home_private_ipv4(candidate) ||
-                (required && strcmp(required, candidate))) continue;
-            snprintf(out, n, "%s", candidate);
-            result = 0;
-            break;
+            SOCKADDR_IN *sin = (SOCKADDR_IN *)u->Address.lpSockaddr;
+            if (sin->sin_family == AF_INET &&
+                sin->sin_addr.s_addr != htonl(INADDR_LOOPBACK) &&
+                sin->sin_addr.s_addr != htonl(INADDR_ANY)) {
+                int score = lan_ip_score(a, sin);
+                if (score > best_score) {
+                    best_score = score;
+                    strncpy(out, inet_ntoa(sin->sin_addr), n - 1);
+                    out[n - 1] = '\0';
+                }
+            }
         }
     }
     free(buf);
-    return result;
+    return best_score >= 0 ? 0 : -1;
 }
 
 /* DER of the PEM cert (malloc'd; caller frees). */
@@ -2257,21 +2280,6 @@ static void draw_stats_type_panel(HDC hdc, const struct snapshot *sn) {
 }
 
 
-static enum adblock_response_state response_state(const struct snapshot *sn) {
-    return adguard_home_response_status(sn ? sn->listeners : NULL,
-        sn ? (size_t)sn->listener_count : 0, sn && sn->valid);
-}
-
-static const wchar_t *response_state_text(enum adblock_response_state state) {
-    switch (state) {
-    case ADBLOCK_RESPONSE_READY: return L"响应监听已绑定";
-    case ADBLOCK_RESPONSE_PARTIAL: return L"响应监听部分确认";
-    case ADBLOCK_RESPONSE_UNBOUND: return L"响应监听未绑定";
-    case ADBLOCK_RESPONSE_NOT_REPORTED: return L"未确认响应监听";
-    default: return L"等待管理服务";
-    }
-}
-
 /* "监听状态" card: lists every socket the server reported through
  * /internal-stats so a port that failed to bind is visible inside the app
  * instead of only in webserver.log. */
@@ -2287,7 +2295,7 @@ static void draw_listener_card(HDC hdc, int x, int y, int w, int h,
         for (int i = 0; i < total; i++)
             if (sn->listeners[i].bound) bound++;
     }
-    const enum adblock_response_state state = response_state(sn);
+    bool ok = live && sn->bind_ok != 0;
 
     HFONT tf = mfont(14, FW_SEMIBOLD);
     HFONT old = (HFONT)SelectObject(hdc, tf);
@@ -2296,14 +2304,17 @@ static void draw_listener_card(HDC hdc, int x, int y, int w, int h,
     TextOutW(hdc, S(x + 16), S(y + 12), L"监听状态", 4);
 
     wchar_t pill[160];
-    if (total)
-        swprintf(pill, 160, L"%ls · %d/%d 个已上报项绑定", response_state_text(state), bound, total);
+    if (live)
+        /* bound == total in the normal case, and printing "10/14" there made a
+           healthy server look like it had four dead ports - so only show the
+           fraction when something is actually wrong. */
+        swprintf(pill, 160, ok ? L"绑定正常 · %d 个监听端口"
+                               : L"有端口绑定失败 · %d/%d 已监听", bound, total);
     else
-        swprintf(pill, 160, L"%ls", response_state_text(state));
+        swprintf(pill, 160, L"服务器暂不可达，无法确认监听状态");
     HFONT pf = mfont(12, FW_NORMAL);
     SelectObject(hdc, pf);
-    SetTextColor(hdc, state == ADBLOCK_RESPONSE_READY ? C_GREEN_TXT :
-                      state == ADBLOCK_RESPONSE_UNBOUND ? RGB(200, 60, 60) : g_pal.muted);
+    SetTextColor(hdc, !live ? g_pal.muted : (ok ? C_GREEN_TXT : RGB(200, 60, 60)));
     SIZE ps;
     GetTextExtentPoint32W(hdc, pill, (int)wcslen(pill), &ps);
     int px = x + w - 18 - (int)(ps.cx / g_scale);
@@ -2343,11 +2354,10 @@ static void draw_listener_card(HDC hdc, int x, int y, int w, int h,
         const wchar_t *msg = live ? L"服务器未上报监听列表（可能是旧版服务器进程）"
                                   : L"正在连接服务器 ...";
         TextOutW(hdc, S(x + 16), S(y + 44), msg, (int)wcslen(msg));
-    } else if ((state == ADBLOCK_RESPONSE_PARTIAL || state == ADBLOCK_RESPONSE_UNBOUND)
-               && h > 130) {
+    } else if (!ok && h > 130) {
         SetTextColor(hdc, RGB(200, 60, 60));
         const wchar_t *msg =
-            L"请在设置中检查未绑定的地址和端口；不一定是端口冲突。";
+            L"提示：切到“设置”页点击“备用端口”即可避开被占用的端口。";
         TextOutW(hdc, S(x + 16), S(y + h - 44), msg, (int)wcslen(msg));
     }
     /* self-measurement: the numbers behind "它很占资源" */
@@ -2377,11 +2387,9 @@ static void draw_statusbar(HDC hdc) {
     SelectObject(hdc, tpold);
     DeleteObject(tp);
 
-    const enum adblock_response_state state = response_state(g_sn);
-    const COLORREF indicator = state == ADBLOCK_RESPONSE_READY ? C_GREEN :
-        state == ADBLOCK_RESPONSE_UNBOUND ? C_RED :
-        state == ADBLOCK_RESPONSE_PARTIAL ? RGB(222, 153, 20) : g_pal.muted;
-    HBRUSH dotb = CreateSolidBrush(indicator);
+    bool connected = g_sn != NULL && g_sn->valid;
+    bool up = connected && g_sn->bind_ok;
+    HBRUSH dotb = CreateSolidBrush(up ? C_GREEN : C_RED);
     HGDIOBJ op = SelectObject(hdc, GetStockObject(NULL_PEN));
     HGDIOBJ ob = SelectObject(hdc, dotb);
     Ellipse(hdc, S(16), S(647), S(28), S(659));
@@ -2393,14 +2401,15 @@ static void draw_statusbar(HDC hdc) {
     HFONT old = (HFONT)SelectObject(hdc, f);
     SetBkMode(hdc, TRANSPARENT);
     wchar_t main[256];
-    const wchar_t *endpoint = g_sn && g_sn->valid ? adguard_home_reported_endpoint(
-        g_sn->listeners, (size_t)g_sn->listener_count, false) : NULL;
-    if (endpoint)
-        swprintf(main, 256, L"%ls · %ls", response_state_text(state), endpoint);
-    else
-        swprintf(main, 256, L"%ls", response_state_text(state));
-    SetTextColor(hdc, state == ADBLOCK_RESPONSE_READY ? C_GREEN_TXT :
-                     state == ADBLOCK_RESPONSE_UNBOUND ? RGB(190, 70, 70) : g_pal.muted);
+    char host[68];
+    const char *active=*g_active_arrival.ip ? g_active_arrival.ip : *g_active_arrival.ipv6 ? g_active_arrival.ipv6 : "localhost";
+    if (!strcmp(active,"0.0.0.0")) active="127.0.0.1";
+    if (!strcmp(active,"::")) active="::1";
+    snprintf(host,sizeof(host),strchr(active,':') ? "[%s]" : "%s",active);
+    swprintf(main, 256, L"%ls · http://%hs:%d  |  https://%hs:%d",
+             up ? L"服务器运行中" : connected ? L"管理可用，响应未就绪" : L"服务器未连接",
+             host, g_active_arrival.http, host, g_active_arrival.https);
+    SetTextColor(hdc, up ? C_GREEN_TXT : RGB(190, 70, 70));
     RECT service_label = {S(40), S(640), S(415), S(662)};
     DrawTextW(hdc, main, -1, &service_label,
               DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -2514,19 +2523,18 @@ static void draw_sidebar(HDC hdc) {
     TextOutW(hdc, S(22), S(48), ver, (int)wcslen(ver));
     rounded_card(hdc, 12, 63, 166, 24, 8, g_pal.nav_active, g_pal.nav_active);
     {
-        const enum adblock_response_state state = response_state(g_sn);
-        const bool healthy = state == ADBLOCK_RESPONSE_READY;
-        const bool degraded = state == ADBLOCK_RESPONSE_PARTIAL || state == ADBLOCK_RESPONSE_UNBOUND;
-        HBRUSH nb = CreateSolidBrush(healthy ? C_GREEN : degraded ? RGB(251,191,36) : RGB(120,135,160));
+        bool connected=g_sn != NULL && g_sn->valid;
+        bool live=connected && g_sn->bind_ok;
+        HBRUSH nb = CreateSolidBrush(live ? C_GREEN : connected ? RGB(251,191,36) : RGB(120,135,160));
         HGDIOBJ nop = SelectObject(hdc, GetStockObject(NULL_PEN));
         HGDIOBJ nob = SelectObject(hdc, nb);
         Ellipse(hdc, S(22), S(70), S(31), S(79));
         SelectObject(hdc, nop);
         SelectObject(hdc, nob);
         DeleteObject(nb);
-        SetTextColor(hdc, healthy ? RGB(110,231,183) : degraded ? RGB(251,191,36) : RGB(143,163,192));
-        const wchar_t *label = response_state_text(state);
-        TextOutW(hdc, S(37), S(67), label, (int)wcslen(label));
+        SetTextColor(hdc, live ? RGB(110,231,183) : connected ? RGB(251,191,36) : RGB(143,163,192));
+        const wchar_t *state=live ? L"服务器运行中" : connected ? L"响应监听失败" : L"等待服务器 ...";
+        TextOutW(hdc,S(37),S(67),state,(int)wcslen(state));
     }
     SelectObject(hdc, old);
     DeleteObject(lf);
@@ -2751,17 +2759,14 @@ static void tray_remove(void) {
 
 
 static void show_adguard_assistant(HWND hwnd) {
-    /* A modal dialog pumps messages; do not let a poll replace the evidence
-     * while the user chooses which DNS clients will use it. */
-    struct listener_info listeners[LISTENER_MAX_GUI];
-    struct adguard_home_inputs state = {.ca_trusted_for_user = g_cert_trusted_flag != 0};
-    if (g_sn && g_sn->valid) {
-        state.management_responding = true;
-        state.listeners = listeners;
-        state.listener_count = (size_t)g_sn->listener_count;
-        memcpy(listeners, g_sn->listeners, state.listener_count * sizeof(listeners[0]));
-    }
-    gui_show_adguard_home_wizard(hwnd, &state, find_verified_lan_ipv4);
+    const struct gui_adguard_runtime state = {
+        .bind_all = g_bind_all,
+        .listener_responding = (g_sn != NULL && g_sn->valid),
+        .ca_trusted_for_user = (g_cert_trusted_flag != 0),
+        .http_port = g_http_port,
+        .https_port = g_https_port
+    };
+    gui_show_adguard_home_wizard(hwnd, &state, first_lan_ip);
 }
 
 /* All GUI autostart entry points use the same saved-settings command.
@@ -4838,19 +4843,18 @@ static void draw_overview_page(HDC hdc) {
     DrawTextW(hdc, txt, -1, &cert_line, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     {
         wchar_t hint[300];
-        const bool live = sn && sn->valid;
-        const wchar_t *http = live ? adguard_home_reported_endpoint(
-            sn->listeners, (size_t)sn->listener_count, false) : NULL;
-        const wchar_t *https = live ? adguard_home_reported_endpoint(
-            sn->listeners, (size_t)sn->listener_count, true) : NULL;
-        if (http && https)
-            swprintf(hint, 300, L"已上报响应监听：%ls · %ls", http, https);
-        else if (http || https)
-            swprintf(hint, 300, L"已上报响应监听：%ls · %ls 尚未确认",
-                     http ? http : https, http ? L"HTTPS" : L"HTTP");
-        else
-            swprintf(hint, 300, L"%ls", live ? L"管理服务可达，未确认响应监听"
-                                            : L"暂无法确认响应监听；设置中的地址不是运行结果");
+        if (*g_bind_ip) {
+            swprintf(hint, 300, L"监听地址：%hs · HTTP %d / HTTPS %d", g_bind_ip, g_http_port, g_https_port);
+        } else if (g_bind_all) {
+            char lan[64] = "";
+            if (first_lan_ip(lan, sizeof(lan)) == 0)
+                swprintf(hint, 300, L"访问地址：本机 http://localhost:%d  ·  局域网 http://%hs:%d",
+                         g_http_port, lan, g_http_port);
+            else
+                swprintf(hint, 300, L"访问地址：本机 http://localhost:%d", g_http_port);
+        } else {
+            swprintf(hint, 300, L"访问地址：http://localhost:%d（其他设备：设置→\"监听所有网卡\"）", g_http_port);
+        }
         SetTextColor(hdc, g_pal.muted);
         RECT address_line = {S(210), S(486), S(1006), S(502)};
         DrawTextW(hdc, hint, -1, &address_line, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
