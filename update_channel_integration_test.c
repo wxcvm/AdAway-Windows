@@ -1,5 +1,10 @@
 /* Real updater discovery and persistent settings, with isolated HTTP fixtures. */
 #define UPDATE_FEED_TEST_HTTP 1
+#ifdef ADBLOCK_PREVIEW_BUILD
+#include <windows.h>
+static int WINAPI fixture_message_box(HWND hwnd, LPCWSTR text, LPCWSTR caption, UINT type);
+#define MessageBoxW fixture_message_box
+#endif
 #include "update_win32.c"
 #include <assert.h>
 
@@ -20,7 +25,34 @@ char *update_fixture_get(const wchar_t *host, const wchar_t *path, size_t *len, 
     char *copy=malloc(*len+1); assert(copy); memcpy(copy,body,*len+1); return copy;
 }
 
+#ifdef ADBLOCK_PREVIEW_BUILD
+static unsigned notices;
+static int WINAPI fixture_message_box(HWND hwnd, LPCWSTR text, LPCWSTR caption, UINT type) {
+    (void)hwnd;
+    (void)type;
+    assert(wcsstr(text, L"GitHub"));
+    assert(!wcscmp(caption, L"ADBlock Preview"));
+    notices++;
+    return IDOK;
+}
+#endif
+
 int main(void) {
+#ifdef ADBLOCK_PREVIEW_BUILD
+    wchar_t preview_ini[MAX_PATH];
+    assert(ini_path(preview_ini, MAX_PATH));
+    assert(GetFileAttributesW(preview_ini) == INVALID_FILE_ATTRIBUTES);
+    assert(update_automatic());
+    update_check_background_async(NULL);
+    update_check_background_async(NULL);
+    assert(notices == 0 && requests == 0 && update_state() == UPDATE_STATE_IDLE);
+    update_check_async(NULL);
+    assert(notices == 1 && requests == 0 && update_state() == UPDATE_STATE_IDLE);
+    update_check_background_async(NULL);
+    assert(notices == 1 && requests == 0);
+    puts("Actual preview callbacks: background silent; manual notice retained.");
+    return 0;
+#endif
     wchar_t ini[MAX_PATH]; struct release_pick pick; DWORD status=0;
     assert(ini_path(ini,MAX_PATH));
     /* Never overwrite a developer or installed application's settings. */

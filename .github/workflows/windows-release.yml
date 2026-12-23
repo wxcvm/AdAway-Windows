@@ -426,6 +426,8 @@ jobs:
           ./update_feed_test.exe tests/fixtures/windows-stable-manifest.json
           gcc -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Ijni update_channel_integration_test.c update_feed.o update_mongoose.o -o update_channel_integration_test.exe -lws2_32 -lwinhttp -lbcrypt -lwintrust -lcrypt32 -ladvapi32 -lshell32
           ./update_channel_integration_test.exe
+          gcc -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -DADBLOCK_PREVIEW_BUILD -Ijni update_channel_integration_test.c update_feed.o update_mongoose.o -o update_preview_callback_test.exe -lws2_32 -lwinhttp -lbcrypt -lwintrust -lcrypt32 -ladvapi32 -lshell32
+          ./update_preview_callback_test.exe
           python tools/embed-portable-updater.py --check
           gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tools/update-portable-fixture.c -o update_portable_fixture.exe
 

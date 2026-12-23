@@ -1180,7 +1180,7 @@ static DWORD WINAPI check_thread(LPVOID param) {
 
 static void update_check_start(HWND hwnd, int background) {
 #ifdef ADBLOCK_PREVIEW_BUILD
-    MessageBoxW(hwnd, L"这是进度预览版。请从 GitHub 预览 Release 手动下载更新；不会使用正式版更新通道。", L"ADBlock Preview", MB_OK | MB_ICONINFORMATION);
+    if (!background) MessageBoxW(hwnd, L"这是进度预览版。请从 GitHub 预览 Release 手动下载更新；不会使用正式版更新通道。", L"ADBlock Preview", MB_OK | MB_ICONINFORMATION);
     return;
 #endif
     /*
