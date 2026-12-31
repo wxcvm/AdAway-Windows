@@ -6,6 +6,13 @@
 #include <assert.h>
 #include <openssl/x509v3.h>
 
+/* wincrypt.h may define X509_NAME as a numeric object identifier after
+   OpenSSL declared its X509_NAME type. This test needs the OpenSSL type
+   only; do not let the Windows macro turn a declaration into an expression. */
+#ifdef X509_NAME
+#undef X509_NAME
+#endif
+
 #define CHECK(x) do { if (!(x)) {fprintf(stderr,"FAIL %s:%d: %s\n",__FILE__,__LINE__,#x);exit(1);} } while (0)
 static unsigned serial = 1;
 static unsigned cases;
