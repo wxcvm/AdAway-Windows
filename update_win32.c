@@ -237,9 +237,11 @@ static unsigned route_count(const struct update_route *route) {
         2u + (unsigned)(sizeof(local_proxies) / sizeof(local_proxies[0]));
 }
 
-/* Named route at session creation avoids a NO_PROXY session accidentally
-   surviving a failed WinHttpSetOption. Never bypass a named proxy for local
-   destinations. */
+/* A named route is explicit even for loopback destinations. Windows proxy
+   resolution can implicitly bypass localhost; subtract that bypass rather
+   than rely on a null list (which merely supplies no explicit exclusions).
+   This is request/session local, never a machine-wide proxy setting. */
+#define UPDATE_NAMED_PROXY_BYPASS L"<-loopback>"
 static HINTERNET open_route(const struct update_route *route, unsigned index) {
     DWORD access = WINHTTP_ACCESS_TYPE_NO_PROXY;
     const wchar_t *proxy = WINHTTP_NO_PROXY_NAME;
@@ -255,10 +257,35 @@ static HINTERNET open_route(const struct update_route *route, unsigned index) {
     } else if (index != 0) return NULL;
     LOG_INFO("network: route %s", route->explicit_proxy ? "explicit proxy" :
         index == 0 ? "direct" : index == 1 ? "system" : "local proxy candidate");
-    HINTERNET session = WinHttpOpen(L"ADBlock-WebServer", access, proxy,
-                                    WINHTTP_NO_PROXY_BYPASS, 0);
+    const wchar_t *bypass = access == WINHTTP_ACCESS_TYPE_NAMED_PROXY
+        ? UPDATE_NAMED_PROXY_BYPASS : WINHTTP_NO_PROXY_BYPASS;
+    HINTERNET session = WinHttpOpen(L"ADBlock-WebServer", access, proxy, bypass, 0);
     if (!session) LOG_WARN("network: route session open failed (Win32 %lu)", (unsigned long)GetLastError());
     return session;
+}
+
+/* Keep explicit proxy policy on the request itself as well as its parent
+   session. Setting WINHTTP_OPTION_PROXY is documented for request handles.
+   A rejected option is a failed request, never permission to use a direct
+   connection. The named session above is retained as defense in depth. */
+static bool apply_explicit_proxy(HINTERNET request, const struct update_route *route) {
+    if (!route->explicit_proxy) return true;
+    WINHTTP_PROXY_INFO policy;
+    policy.dwAccessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+    policy.lpszProxy = (LPWSTR)route->proxy;
+    policy.lpszProxyBypass = (LPWSTR)UPDATE_NAMED_PROXY_BYPASS;
+    if (WinHttpSetOption(request, WINHTTP_OPTION_PROXY, &policy, sizeof(policy))) return true;
+    LOG_WARN("network: explicit request proxy configuration failed (Win32 %lu)",
+             (unsigned long)GetLastError());
+    return false;
+}
+
+/* Numerical failure evidence without exposing a subscription URL or credentials. */
+static bool winhttp_success(BOOL result, const char *stage) {
+    if (result) return true;
+    DWORD error = GetLastError();
+    LOG_WARN("network: %s failed (Win32 %lu)", stage, (unsigned long)error);
+    return false;
 }
 
 /* Network settings snapshot for this package only. A mirror is never used
@@ -284,16 +311,20 @@ static bool package_endpoint(const struct update_endpoint *origin,
    This is a completion deadline, not a promise of hard cancellation. */
 static bool request_timeouts(HINTERNET h, unsigned long long start, unsigned budget) {
     unsigned left = update_remaining_ms(GetTickCount64(), start, budget);
-    if (!left) return false;
+    if (!left) {
+        LOG_WARN("network: request deadline exhausted");
+        return false;
+    }
     int quick = (int)(left < 15000u ? left : 15000u);
     int send = (int)(left < 20000u ? left : 20000u);
     int recv = (int)(left < 45000u ? left : 45000u);
-    return WinHttpSetTimeouts(h, quick, quick, send, recv) != 0;
+    return winhttp_success(WinHttpSetTimeouts(h, quick, quick, send, recv), "WinHttpSetTimeouts");
 }
 
 static bool strict_redirects(HINTERNET request) {
     DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    return WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)) != 0;
+    return winhttp_success(WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)),
+                           "strict redirect policy");
 }
 
 /* Metadata is trusted only from an authenticated GitHub HTTPS endpoint,
@@ -596,7 +627,8 @@ static char *http_get(const wchar_t *host, const wchar_t *path, size_t *out_len,
         if (!connect) goto done;
         request = WinHttpOpenRequest(connect, L"GET", endpoint.path, NULL, WINHTTP_NO_REFERER,
                                      WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-        if (!request || !strict_redirects(request) ||
+        if (!request) { winhttp_success(FALSE, "WinHttpOpenRequest"); goto done; }
+        if (!apply_explicit_proxy(request, &route) || !strict_redirects(request) ||
             !request_timeouts(request, start, budget)) goto done;
         if (!WinHttpSendRequest(request,
                                 L"User-Agent: ADBlock-WebServer\r\nAccept: application/vnd.github+json\r\n",
@@ -783,7 +815,9 @@ static int http_download_to_file_limit(const wchar_t *url, const wchar_t *file,
             ? WinHttpOpenRequest(connect, L"GET", endpoint.path, NULL, WINHTTP_NO_REFERER,
                                  WINHTTP_DEFAULT_ACCEPT_TYPES, endpoint.secure ? WINHTTP_FLAG_SECURE : 0)
             : NULL;
-        if (!request || !strict_redirects(request) ||
+        if (!connect) { winhttp_success(FALSE, "WinHttpConnect"); goto cleanup; }
+        if (!request) { winhttp_success(FALSE, "WinHttpOpenRequest"); goto cleanup; }
+        if (!apply_explicit_proxy(request, &route) || !strict_redirects(request) ||
             !request_timeouts(request, started, budget_ms)) goto cleanup;
         wchar_t hdrs[512] = L"";
         if (have > 0 && swprintf(hdrs, 512, L"Range: bytes=%llu-\r\n", have) < 0) goto cleanup;
@@ -791,14 +825,15 @@ static int http_download_to_file_limit(const wchar_t *url, const wchar_t *file,
             if (wcslen(hdrs) + wcslen(extra_headers) >= 512) goto cleanup;
             wcscat(hdrs, extra_headers);
         }
-        if (!WinHttpSendRequest(request, hdrs[0] ? hdrs : WINHTTP_NO_ADDITIONAL_HEADERS,
+        if (!winhttp_success(WinHttpSendRequest(request, hdrs[0] ? hdrs : WINHTTP_NO_ADDITIONAL_HEADERS,
                                hdrs[0] ? (DWORD)-1L : 0,
-                               WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+                               WINHTTP_NO_REQUEST_DATA, 0, 0, 0), "WinHttpSendRequest") ||
             !request_timeouts(request, started, budget_ms) ||
-            !WinHttpReceiveResponse(request, NULL) ||
+            !winhttp_success(WinHttpReceiveResponse(request, NULL), "WinHttpReceiveResponse") ||
             !request_timeouts(request, started, budget_ms) ||
-            !WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX))
+            !winhttp_success(WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX),
+                                 "WinHttpQueryHeaders status"))
             goto cleanup;
         received = true;
         bool has_length = WinHttpQueryHeaders(request,

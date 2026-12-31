@@ -14,8 +14,8 @@
 static HINTERNET fake_session = (HINTERNET)(uintptr_t)1;
 static HINTERNET fake_connect = (HINTERNET)(uintptr_t)2;
 static HINTERNET fake_request = (HINTERNET)(uintptr_t)3;
-static unsigned opens, sends, named_opens, timeouts, redirects;
-static bool fail_open, fail_policy, delay_response;
+static unsigned opens, sends, named_opens, timeouts, redirects, proxy_options;
+static bool fail_open, fail_policy, fail_proxy, delay_response;
 static unsigned long long tick;
 static DWORD reply_code;
 static size_t offset;
@@ -26,8 +26,8 @@ static INTERNET_PORT contacted_port;
 static DWORD contacted_flags;
 
 static void reset_fixture(void) {
-    opens = sends = named_opens = timeouts = redirects = 0;
-    fail_open = fail_policy = delay_response = false;
+    opens = sends = named_opens = timeouts = redirects = proxy_options = 0;
+    fail_open = fail_policy = fail_proxy = delay_response = false;
     tick = 100;
     reply_code = 200;
     offset = 0;
@@ -43,7 +43,7 @@ static HINTERNET fixture_open(LPCWSTR ua, DWORD access, LPCWSTR proxy,
     ++opens;
     if (access == WINHTTP_ACCESS_TYPE_NAMED_PROXY) {
         ++named_opens;
-        assert(proxy && wcslen(proxy) < 320 && !bypass);
+        assert(proxy && wcslen(proxy) < 320 && bypass && !wcscmp(bypass,L"<-loopback>"));
         wcscpy(proxy_setting, proxy);
     }
     return fail_open ? NULL : fake_session;
@@ -64,7 +64,17 @@ static HINTERNET fixture_request(HINTERNET h, LPCWSTR verb, LPCWSTR path, LPCWST
     wcscpy(contacted_path,path); contacted_flags=flags; offset=0; return fake_request;
 }
 static BOOL fixture_option(HINTERNET h, DWORD option, LPVOID value, DWORD size) {
-    assert(h == fake_request && option == WINHTTP_OPTION_REDIRECT_POLICY);
+    assert(h == fake_request);
+    if (option == WINHTTP_OPTION_PROXY) {
+        assert(size == sizeof(WINHTTP_PROXY_INFO));
+        const WINHTTP_PROXY_INFO *policy=value;
+        assert(policy->dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY);
+        assert(policy->lpszProxy && !wcscmp(policy->lpszProxy,proxy_setting));
+        assert(policy->lpszProxyBypass && !wcscmp(policy->lpszProxyBypass,L"<-loopback>"));
+        ++proxy_options;
+        return !fail_proxy;
+    }
+    assert(option == WINHTTP_OPTION_REDIRECT_POLICY);
     assert(size == sizeof(DWORD));
     assert(*(DWORD *)value == WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP);
     ++redirects; return !fail_policy;
@@ -143,7 +153,7 @@ int main(void) {
     assert(!wcscmp(proxy_setting,L"127.0.0.1:17890"));
     assert(!wcscmp(contacted_host,L"127.0.0.1") && contacted_port==34567);
     assert(!wcscmp(contacted_path,L"/?q=1") && !(contacted_flags & WINHTTP_FLAG_SECURE));
-    assert(redirects==1 && timeouts>=4);
+    assert(redirects==1 && timeouts>=4 && proxy_options==1);
     FILE *fp=_wfopen(file,L"rb"); char body[16]={0}; assert(fp);
     assert(fread(body,1,sizeof(body),fp)==strlen(response)); fclose(fp);
     assert(!strcmp(body,response));
@@ -189,6 +199,15 @@ int main(void) {
     fail_policy=true;
     assert(!adblock_http_download_bounded(L"https://github.com/list",file,1024,1500));
     assert(opens>0 && opens==named_opens && sends==0 && redirects>0);
+
+    reset_fixture();
+    fail_proxy=true;
+    assert(!adblock_http_download_bounded(L"http://127.0.0.1:34567/",file,1024,1500));
+    assert(opens>0 && opens==named_opens && sends==0 && proxy_options==opens);
+    reset_fixture();
+    fail_proxy=true;
+    assert(!http_get(L"github.com",L"/manifest",&len,&status));
+    assert(opens==1 && named_opens==1 && sends==0 && proxy_options==1);
 
     reset_fixture();
     fail_open=true;
