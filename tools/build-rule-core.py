@@ -96,18 +96,32 @@ static bool block_set_contains(const char *host, size_t length) {
     char domain[254]; memcpy(domain, host, length); domain[length] = 0;
     return bs_query(&s_native_block_rules, domain).decision.action == CORE_NXDOMAIN;
 }
-static void block_set_load(const char *resource_dir) {
+static bool block_set_load(const char *resource_dir) {
     char path[PATH_MAX];
     int length = snprintf(path, sizeof(path), "%s/subscriptions.txt", resource_dir);
     if (length < 0 || (size_t)length >= sizeof(path) || !bs_reload(&s_native_block_rules, path)) {
-        LOG_WARN("Subscription update rejected; retaining previous rules"); return;
+        LOG_WARN("Subscription update rejected; retaining previous rules"); return false;
     }
     struct bs_result state = bs_query(&s_native_block_rules, "localhost");
     s_block_used = state.count; s_subs_domains = state.count;
     LOG_INFO("proxy: %zu domain rules published at generation %llu", state.count, (unsigned long long)state.generation);
+    return true;
 }
 
 ''' + source[end:]
+    # The native snapshot loader retains the previous generation on failure.
+    # Return a rejected control receipt instead of claiming that old data was
+    # successfully reloaded. Keep the original successful reply unchanged.
+    load_command = """        } else if (mg_strcmp(cmd, mg_str("reload_subscriptions")) == 0) {
+            block_set_load(s->resource_dir);"""
+    if source.count(load_command) != 1:
+        raise ValueError("subscription control hook changed")
+    source = source.replace(load_command, """        } else if (mg_strcmp(cmd, mg_str("reload_subscriptions")) == 0) {
+            if (!block_set_load(s->resource_dir)) {
+                mg_http_reply(c, 409, "Content-Type: text/plain\\r\\nCache-Control: no-store\\r\\n",
+                              "ERROR: subscription rules rejected; previous active rules retained");
+                return;
+            }""", 1)
     # Windows-only audited compatibility overlay. The upstream Android core
     # stays immutable and is verified above by SHA-256; do not mutate the
     # pinned jni/ source cache. This fixes independent installations sharing
@@ -159,7 +173,7 @@ static void block_set_load(const char *resource_dir) {
         return 0;
     }
     if (single == NULL) {
-        LOG_WARN("Unable to obtain per-install singleton; launching UI anyway.");
+        LOG_WARN("Per-install mutex unavailable; requiring exclusive resource ownership.");
     }'''
     source = source[:left] + replacement + source[right:]
     if "android/log.h" not in source or "win32_dirent.h" not in source:
@@ -176,6 +190,10 @@ static void block_set_load(const char *resource_dir) {
     logs = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(logs)
     source = logs.prepare_logs(source)
+    spec = importlib.util.spec_from_file_location("ca_overlay", pathlib.Path(__file__).with_name("ca-core-overlay.py"))
+    ca = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ca)
+    source = ca.prepare_ca(source)
     # Parse arguments before the singleton guard, but defer resource/CA
     # initialization until a real server has acquired its normal guard.
     # Registry-only commands do not own a server or its control token.
@@ -201,6 +219,16 @@ static void block_set_load(const char *resource_dir) {
     autostart_hook(parse_block, '''    if (!s.autostart) {
         char resource_path[PATH_MAX];
         memcpy(resource_path,s.resource_dir,sizeof(resource_path));
+#ifdef _WIN32
+        /* Keep this exclusive handle for the process lifetime. Autostart-only
+         * actions skip both the guard and all resource initialization. */
+        HANDLE resource_owner=resource_owner_acquire(resource_path);
+        if (resource_owner==INVALID_HANDLE_VALUE) {
+            LOG_FATAL("Resource ownership unavailable (Win32 error %lu); no CA or token written",
+                      (unsigned long)GetLastError());
+            return EXIT_FAILURE;
+        }
+#endif
         s.init=false;
         if (!setup_resources_dir(&s,resource_path)) return EXIT_FAILURE;
     }
@@ -214,8 +242,8 @@ static void block_set_load(const char *resource_dir) {
     DWORD exe_len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);''')
     autostart_hook('    HANDLE single = CreateMutexW(NULL, FALSE, global_name);',
                    '    single = CreateMutexW(NULL, FALSE, global_name);')
-    autostart_hook('        LOG_WARN("Unable to obtain per-install singleton; launching UI anyway.");\n    }\n#endif',
-                   '        LOG_WARN("Unable to obtain per-install singleton; launching UI anyway.");\n    }\n    }\n#endif')
+    autostart_hook('        LOG_WARN("Per-install mutex unavailable; requiring exclusive resource ownership.");\n    }\n#endif',
+                   '        LOG_WARN("Per-install mutex unavailable; requiring exclusive resource ownership.");\n    }\n    }\n#endif')
     autostart_hook('    if (control_token_init(s.resource_dir))\n        LOG_INFO("control: token written to resources/control_token.txt");\n    else\n        LOG_WARN("control: could not write resources/control_token.txt - "\n                 "dashboard /control calls will be refused");',
                    '''    if (!s.autostart) {
         if (control_token_init(s.resource_dir))
@@ -224,6 +252,7 @@ static void block_set_load(const char *resource_dir) {
             LOG_WARN("control: could not write resources/control_token.txt - "
                      "dashboard /control calls will be refused");
     }''')
+    autostart_hook('#include "mongoose/mongoose.h"', '#include "mongoose/mongoose.h"\n#ifdef _WIN32\n#include "resource_owner_win32.h"\n#endif')
     # Shared listener lifetime policy, applied after listener/log overlays.
     def listener_hook(old, new):
         nonlocal source

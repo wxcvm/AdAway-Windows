@@ -16,7 +16,7 @@ def prepare_restart(source):
             struct restart_command *command = NULL;
             DWORD child_pid = 0;
             DWORD restart_error = restart_prepare(s.resource_dir, false, &command);
-            if (!restart_error) restart_error = restart_launch(command, &single, &child_pid);
+            if (!restart_error) restart_error = restart_launch(command, &child_pid);
             free(command);
             if (restart_error) {
                 wchar_t failure[256];
@@ -28,6 +28,23 @@ def prepare_restart(source):
             LOG_INFO("Restart process created: PID %lu; readiness is verified by the new instance", (unsigned long)child_pid);
         }'''
     source=source.replace(old,restart,1)
+    main='int main(int argc, char *argv[]) {'
+    if source.count(main)!=1:
+        raise ValueError("upstream main entry changed")
+    source=source.replace(main,main+"""
+#ifdef _WIN32
+    /* A restart successor waits before even parsing paths or acquiring
+       resource ownership. The old process retains both guards and any
+       outstanding worker lifetime; no old-generation writes can overlap. */
+    DWORD parent_wait_error = restart_wait_parent(&argc, argv);
+    if (parent_wait_error) {
+        wchar_t failure[256];
+        swprintf(failure, 256, L"等待旧 AdAway 退出失败（错误 %lu）。未修改资源，请手动重新打开。", (unsigned long)parent_wait_error);
+        MessageBoxW(NULL, failure, L"AdAway 重新启动失败", MB_OK | MB_ICONERROR);
+        return EXIT_FAILURE;
+    }
+#endif
+""",1)
     attached='''        int rc = adblock_gui_run(&args);
         if (rc != 0)
             LOG_FATAL("Dashboard window could not be created (exit code %d).", rc);

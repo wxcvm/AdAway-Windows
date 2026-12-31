@@ -36,9 +36,9 @@ int update_automatic(void);
 int update_set_automatic(int enabled);
 int update_portable_mode(void);
 int update_set_portable_mode(int enabled);
-/* Download url into file with the updater's HTTP client (WinHTTP, proxy
-   detection, resume, retries). The dashboard's subscription updater uses this
-   so the platform has one HTTP implementation, not two. Returns 1 on success. */
+/* Fresh HTTP(S) download with the same request-local WinHTTP/proxy logic as
+   the subscription downloader. Official release mirror/resume is internal
+   only, with an independently verified digest. Returns 1 on complete success. */
 int adblock_http_download(const wchar_t *url, const wchar_t *file);
 /* Fresh bounded subscription request: no unverified range-resume or partial success. */
 int adblock_http_download_bounded(const wchar_t *url, const wchar_t *file,

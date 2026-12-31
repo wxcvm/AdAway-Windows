@@ -84,6 +84,32 @@ int main(int argc, char *argv[]) {
                  "--stats-port %d --minimized",
                  exe, s.resource_dir, s.http_port, s.https_port, s.stats_port);''',
          '''        snprintf(cmd, sizeof(cmd), "\\"%s\\" --resources \\"%s\\" --minimized", exe, s.resource_dir);''')
+    # The registry is owned by the server event loop. Keep the actual listener
+    # connection identity until MG_EV_CLOSE; closing a client cannot mark the
+    # parent listener down and startup failures retain an unbound entry.
+    hook('    bool bound;\n    bool ipv6;\n    bool loopback;\n};', '    bool bound;\n    bool ipv6;\n    bool loopback;\n    struct mg_connection *connection;\n};')
+    hook('static void listener_record(const char *name, const char *url, bool bound) {',
+         'static void listener_record(const char *name, const char *url, struct mg_connection *connection) {\n'
+         '    bool bound=connection!=NULL;')
+    hook('    l->bound = bound;', '    l->bound = bound;\n    l->connection = connection;')
+    hook('    listener_record(name, url, c != NULL);', '    listener_record(name, url, c);')
+    hook('/* Bind with a few retries:', r'''static void listener_closed(struct mg_connection *connection) {
+    if (!connection) return;
+    for (int i=0;i<s_listener_count;i++) {
+        struct listener_state *l=&s_listeners[i];
+        if (l->connection!=connection) continue;
+        l->connection=NULL;
+        l->bound=false;
+        if (!strcmp(l->name,"http")) s_main_http_bound=false;
+        LOG_WARN("Listener closed: %s (%s)",l->addr,l->name);
+        break;
+    }
+}
+
+/* Bind with a few retries:''')
+    hook('    if (ev == MG_EV_CLOSE) {\n        /* Drop any in-flight transparent-proxy request of this client. */',
+         '    if (ev == MG_EV_CLOSE) {\n        if (c->is_listening) { listener_closed(c); return; }\n'
+         '        /* Drop any in-flight transparent-proxy request of this client. */')
     begin = source.index('    const char *v4 = s.bind_all ? "0.0.0.0" : "127.0.0.1";')
     end = source.index('\n\n    char startup_warning', begin)
     source = source[:begin] + '''    lp_urls(&s.listeners, s.bind_ip, s.bind_all, s.http_port, s.https_port,
@@ -96,7 +122,7 @@ int main(int argc, char *argv[]) {
     const char *names[4]={"http","https","http6","https6"};
     bool failed=address_start_error!=NO_ERROR;
     const char *failed_url=http_url;
-    if (address_start_error) for (int i=0;i<4;i++) if (*urls[i]) listener_record(names[i],urls[i],false);
+    if (address_start_error) for (int i=0;i<4;i++) if (*urls[i]) listener_record(names[i],urls[i],NULL);
     if (!failed) for (int i=0;i<4;i++) if (*urls[i]) {
         response[i]=bind_try(&mgr,urls[i],fn,&s,names[i]);
         if (!response[i] && (s.listeners.explicit_pair || i==0)) { failed=true; failed_url=urls[i]; }
