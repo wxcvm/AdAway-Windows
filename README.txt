@@ -23,7 +23,8 @@ ADBlock 拦截服务器 - Windows 11 (x64) 独立版
   3. 在仪表盘中：
      - "信任 CA" - 按提示检查/导入本机 CA；HTTPS 能否被信任
        仍取决于客户端的证书库、浏览器设置和证书固定策略；
-     - "打开测试页" - 打开 https://localhost:8443/internal-test；
+     - "打开测试页" - 打开当前实际响应监听的 /internal-test（默认
+       HTTPS 127.0.0.1:8443；自定义地址使用 HTTP，HTTPS 严格检测见联动诊断）；
      - "开机自启动" - 注册 HKCU Run（无需管理员；命令行带 --minimized，
        开机后常驻托盘）；
      - "深色外观" - 立即切换深色主题并记住选择（未勾选时跟随 Windows）；
@@ -50,16 +51,16 @@ ADBlock 拦截服务器 - Windows 11 (x64) 独立版
   * webserver.log      与 exe 同目录（超过 1 MB 自动轮转）：绑定失败、
                        证书生成、配置重载等事件都会记录；
   * webserver.ini      保存 http/https 端口、bind_all、theme；
-                       也可手工写 proxy=127.0.0.1:7890 指定更新用的代理；
-                       不写时更新器按顺序自动选线路：直连 → 系统代理设置
-                       → 上面这个 proxy → HTTPS_PROXY/HTTP_PROXY 环境变量
-                       → 本机常用代理端口（7890/7891/10809/10808/1080/
-                       8888），每条线路都真的发一次 HTTPS 请求验证，
-                       选中的线路会写进 webserver.log；
-                       连不上 GitHub 时还可以写 mirror=（GitHub 加速站），
-                       例如 mirror=https://ghfast.top/ —— 清单和更新包都会
-                       改成从加速站取，下载后仍然强制校验发布方的
-                       SHA-256，加速站无法替换成别的程序；
+                       也可手工写 proxy=127.0.0.1:7890，优先于其他线路；
+                       未设置时使用 HTTPS_PROXY/HTTP_PROXY 环境变量指定的
+                       代理（仅支持 HTTP 代理 host:port，可带 http://）；
+                       显式代理无效或不可达时停止，不回退直连。都未设置时，
+                       请求才按直连 → 系统代理 → 本机常用代理端口尝试。
+                       mirror=https://ghfast.top/ 可加速更新包（仅 HTTPS）；
+                       清单/API 和 SHA-256 必须从官方 GitHub HTTPS 获取，
+                       镜像不能提供摘要。官方元数据暂不可达时不提供自动更新，
+                       不用旧磁盘缓存提供自动更新选项。订阅 HTTP(S) 链接及自定义
+                       端口保持原意，不走更新镜像；HTTPS 不降级到 HTTP。
                        每次检查的线路、HTTP 状态码与耗时都会写进
                        webserver.log，失败时先看那几行就能知道卡在哪；
     证书信任：设置页“信任 CA”会同时写入“当前用户根”和（有管理员权限时的）

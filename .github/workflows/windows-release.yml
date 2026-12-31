@@ -123,6 +123,12 @@ jobs:
           python tools/check-control-ids.py
           gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic subscription_settings_win32.c subscription_settings_win32_test.c -o subscription_settings_win32_test.exe
           ./subscription_settings_win32_test.exe
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic subscription_result_text_test.c -o subscription_result_text_test.exe
+          ./subscription_result_text_test.exe
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic resource_owner_win32_test.c -o resource_owner_win32_test.exe
+          resource_fixture=$(mktemp -d)
+          ./resource_owner_win32_test.exe "$(cygpath -m "$resource_fixture")"
+          rmdir "$resource_fixture"
           gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic subscription_settings_win32.c subscription_display_win32.c subscription_display_win32_test.c -o subscription_display_win32_test.exe -lwinhttp
           ./subscription_display_win32_test.exe
           gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic policy_settings_win32.c policy_settings_win32_test.c -o policy_settings_win32_test.exe
@@ -426,6 +432,12 @@ jobs:
           ./update_feed_test.exe tests/fixtures/windows-stable-manifest.json
           gcc -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Ijni update_channel_integration_test.c update_feed.o update_mongoose.o -o update_channel_integration_test.exe -lws2_32 -lwinhttp -lbcrypt -lwintrust -lcrypt32 -ladvapi32 -lshell32
           ./update_channel_integration_test.exe
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic update_transport_policy_test.c -o update_transport_policy_test.exe
+          ./update_transport_policy_test.exe
+          gcc -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Ijni update_transport_integration_test.c update_feed.o update_mongoose.o -o update_transport_integration_test.exe -lws2_32 -lwinhttp -lbcrypt -lwintrust -lcrypt32 -ladvapi32 -lshell32
+          ./update_transport_integration_test.exe
+          gcc -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Ijni update_transport_loopback_test.c update_feed.o update_mongoose.o -o update_transport_loopback_test.exe -lws2_32 -lwinhttp -lbcrypt -lwintrust -lcrypt32 -ladvapi32 -lshell32
+          ./update_transport_loopback_test.exe
           python tools/embed-portable-updater.py --check
           gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tools/update-portable-fixture.c -o update_portable_fixture.exe
 
@@ -488,6 +500,13 @@ jobs:
           gcc -std=c11 -O2 -DMG_TLS=0 -DMG_ENABLE_IPV6=1 -Wall -Wextra -Werror -pedantic -Ijni -Ilog-contract log-contract/query_log_store_test.c dashboard_mongoose.o -o query_log_store_test.exe -lws2_32 -lbcrypt
           ./query_log_store_test.exe "$(cygpath -m "$RUNNER_TEMP")"
           python3 tools/build-rule-core.py jni/webserver.c .build-core/stats-bounds-core.c
+          python3 tools/subscription-control-fixture.py .build-core/stats-bounds-core.c .build-core/subscription-control-test.c
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Ishared-contract .build-core/subscription-control-test.c -o subscription-control-test.exe -lws2_32
+          mkdir -p .build-core/subscription-control-fixture
+          ./subscription-control-test.exe .build-core/subscription-control-fixture
+          python3 tools/listener-liveness-fixture.py .build-core/stats-bounds-core.c .build-core/listener-liveness-test.c
+          gcc -std=c11 -O2 -DMG_TLS=0 -DMG_ENABLE_IPV6=1 -Wall -Wextra -Werror -pedantic -Ijni .build-core/listener-liveness-test.c dashboard_mongoose.o -o listener-liveness-test.exe -lws2_32 -lbcrypt
+          ./listener-liveness-test.exe
           python3 tools/stats-counter-fixture.py .build-core/stats-bounds-core.c .build-core/stats-counter-test.c
           gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic .build-core/stats-counter-test.c -o stats-counter-test.exe
           ./stats-counter-test.exe
@@ -580,6 +599,19 @@ jobs:
           cp README.txt dist/README.txt
           cp THIRD_PARTY_LICENSES.md dist/THIRD_PARTY_LICENSES.md
           cp start.bat dist/start.bat
+
+      - name: Test CA identity, rotation rollback and leaf verification with pinned OpenSSL
+        shell: msys2 {0}
+        timeout-minutes: 3
+        run: |
+          fixture=$(mktemp -d)
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
+            -I.openssl-build/install/include ca_rotation_test.c -o ca-rotation-test.exe \
+            .openssl-build/install/lib/libssl.a .openssl-build/install/lib/libcrypto.a \
+            -lws2_32 -lwinmm -lpthread -lgdi32 -luser32 -lcomdlg32 -lshell32 \
+            -ladvapi32 -lcrypt32 -liphlpapi -ldwmapi -luxtheme -lpsapi -lwinhttp \
+            -lbcrypt -lwintrust
+          ./ca-rotation-test.exe "$(cygpath -m "$fixture")"
 
       - name: Test Mongoose shared TLS manager context with pinned OpenSSL 3.5.9
         shell: msys2 {0}
@@ -863,6 +895,11 @@ jobs:
         timeout-minutes: 3
         run: ./tools/test-save-restart.ps1
 
+      - name: Test unchanged implicit default GUI save and monitor compatibility
+        shell: pwsh
+        timeout-minutes: 3
+        run: ./tools/test-save-restart.ps1 -LegacyDefault
+
       - name: Preserve production GUI restart evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -870,6 +907,7 @@ jobs:
           name: windows-save-restart
           path: |
             save-restart-results.json
+            save-restart-legacy-results.json
             restart-diagnostics/**
           if-no-files-found: warn
 

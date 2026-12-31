@@ -1,6 +1,7 @@
 # Disposable runner: production GUI, production singleton, real saved INI and new PID.
-param([string]$Executable='dist/webserver.exe')
+param([string]$Executable='dist/webserver.exe', [switch]$LegacyDefault)
 $ErrorActionPreference='Stop'
+$report=if ($LegacyDefault) { 'save-restart-legacy-results.json' } else { 'save-restart-results.json' }
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Production GUI restart test requires disposable CI desktop' }
 Add-Type @'
 using System; using System.Runtime.InteropServices; using System.Text;
@@ -40,22 +41,31 @@ New-Item -ItemType Directory -Path $root | Out-Null
 Copy-Item (Join-Path (Split-Path (Resolve-Path $Executable)) '*') $root -Recurse
 $exe=Join-Path $root 'webserver.exe'; $ini=Join-Path $root 'webserver.ini'; $res=(Join-Path $root 'resources')+'\'
 $ports=[Collections.Generic.HashSet[int]]::new()
-while ($ports.Count -lt 5) { [void]$ports.Add((Free-Port)) }; $ports=@($ports)
+while ($ports.Count -lt 5) { $candidate=Free-Port; if ($candidate -notin @(80,443)) { [void]$ports.Add($candidate) } }; $ports=@($ports)
 $http=$ports[0]; $https=$ports[1]; $stats=$ports[2]; $newHttp=$ports[3]; $newHttps=$ports[4]
-Set-Content -LiteralPath $ini -Encoding ascii -Value "http_port=$http`nhttps_port=$https`nstats_port=$stats`nlisten_ipv4=127.0.0.1`nlisten_ipv6=`nlistener_auto_create=0`n[settings]`nautomatic_update=0"
+$bindings="listen_ipv4=127.0.0.1`nlisten_ipv6="
+if ($LegacyDefault) {
+ $bindings="bind_ip=`nbind_all=0"
+ $newHttp=$http; $newHttps=$https
+}
+Set-Content -LiteralPath $ini -Encoding ascii -Value "http_port=$http`nhttps_port=$https`nstats_port=$stats`n${bindings}`nlistener_auto_create=0`n[settings]`nautomatic_update=0"
 # Correct CRT escaping of a quoted argument ending in backslash.
 $arguments='--resources "'+$res.TrimEnd('\')+'\\"'
 $initial=Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -WindowStyle Hidden -PassThru
 $firstFailure=$null; $stage='initial server'
 try {
- [void](Wait-Stats $http)
+ $initialStats=Wait-Stats $http
+ $expectedMonitors=@('mon80','mon80-6','mon443','mon443-6')
+ $initialMonitors=@($initialStats.listeners | Where-Object { $_.name -in $expectedMonitors } | ForEach-Object { $_.name })
+ if ($LegacyDefault -and $initialMonitors.Count -ne 4) { throw 'Implicit default fixture did not record all four compatibility listeners' }
+ if (!$LegacyDefault -and $initialMonitors.Count) { throw 'Explicit custom fixture acquired unintended compatibility listeners' }
  $stage='locate production window'
  $deadline=[DateTime]::UtcNow.AddSeconds(5)
  do { $initial.Refresh(); $window=[RestartUi]::Find([uint32]$initial.Id); if ($window -ne [IntPtr]::Zero -and [RestartUi]::GetDlgItem($window,1105) -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 50 } while ([DateTime]::UtcNow -lt $deadline)
  if ($window -eq [IntPtr]::Zero -or [RestartUi]::GetDlgItem($window,1105) -eq [IntPtr]::Zero) { throw 'Production settings controls missing' }
  $result=[IntPtr]::Zero
  [void][RestartUi]::Send($window,0x111,[IntPtr](65536+47000+2),[IntPtr]::Zero,2,5000,[ref]$result)
- Set-Text $window 1101 "$newHttp"; Set-Text $window 1102 "$newHttps"
+ if (!$LegacyDefault) { Set-Text $window 1101 "$newHttp"; Set-Text $window 1102 "$newHttps" }
  $stage='locked INI save'
  # Failed atomic save must preserve the old process, old INI and live port.
  $original=[IO.File]::ReadAllText($ini)
@@ -76,11 +86,17 @@ try {
  if ($next.Path -ne $exe) { throw 'Port belongs to a different installation' }
  $saved=[IO.File]::ReadAllText($ini)
  if ($saved -notmatch "(?m)^http_port=$newHttp\s*$" -or $saved -notmatch "(?m)^https_port=$newHttps\s*$" -or [int]$newStats.stats_port -ne $stats) { throw 'Relaunched process did not load saved INI' }
- [ordered]@{ passed=$true; productionGui=$true; baselineSaveFailurePreserved=$true; initialPid=$initial.Id; newPid=$next.Id; oldHttp=$http; savedHttp=$newHttp; savedHttps=$newHttps; statsPort=$stats; trailingResourceBackslash=$true; hostNetworkChanges=$false } | ConvertTo-Json | Set-Content save-restart-results.json
+ $newMonitors=@($newStats.listeners | Where-Object { $_.name -in $expectedMonitors } | ForEach-Object { $_.name })
+ if ($LegacyDefault) {
+  if ($saved -match '(?m)^listen_ipv[46]=' -or $saved -notmatch '(?m)^bind_ip=\s*$' -or $newMonitors.Count -ne 4) { throw 'Unchanged implicit default save lost legacy compatibility mode' }
+ } else {
+  if ($saved -notmatch '(?m)^listen_ipv4=127\.0\.0\.1\s*$' -or $saved -notmatch '(?m)^listen_ipv6=\s*$' -or $newMonitors.Count) { throw 'Explicit listener save lost exact families or gained compatibility ports' }
+ }
+ [ordered]@{ passed=$true; productionGui=$true; baselineSaveFailurePreserved=$true; initialPid=$initial.Id; newPid=$next.Id; oldHttp=$http; savedHttp=$newHttp; savedHttps=$newHttps; statsPort=$stats; trailingResourceBackslash=$true; legacyDefault=[bool]$LegacyDefault; initialMonitors=$initialMonitors; newMonitors=$newMonitors; hostNetworkChanges=$false } | ConvertTo-Json | Set-Content -LiteralPath $report
 } catch {
  $firstFailure=$_
  Write-Warning "Production restart fixture failed at [$stage]: $($_.Exception.Message)"
- [ordered]@{ passed=$false; stage=$stage; error=$_.Exception.Message; fixture=$root; initialPid=$initial.Id; hostNetworkChanges=$false } | ConvertTo-Json | Set-Content save-restart-results.json
+ [ordered]@{ passed=$false; stage=$stage; error=$_.Exception.Message; fixture=$root; initialPid=$initial.Id; hostNetworkChanges=$false } | ConvertTo-Json | Set-Content -LiteralPath $report
  New-Item -ItemType Directory -Force -Path restart-diagnostics | Out-Null
  # This fixture creates its own credential-free INI and only local requests.
  foreach ($path in @($ini,(Join-Path $res 'webserver.log'),(Join-Path $res 'webserver.log.1'))) {

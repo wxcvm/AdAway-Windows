@@ -13,6 +13,7 @@
 #include "update_win32.h"
 #include "gui_win32.h"
 #include "update_feed.h"
+#include "update_transport_policy.h"
 #ifdef UPDATE_FEED_TEST_HTTP
 char *update_fixture_get(const wchar_t *, const wchar_t *, size_t *, DWORD *);
 #endif
@@ -49,20 +50,11 @@ char *update_fixture_get(const wchar_t *, const wchar_t *, size_t *, DWORD *);
 static HWND s_update_hwnd;
 
 /*
- * What the route probe asks for: the exact manifest the update check needs.
- * Asking for this URL validates github.com *and* the release-assets host the
- * 302 points at, in one request (audit item 41). Defined here because the probe
- * is far above UPDATE_MANIFEST_PATH.
- */
-#define UPDATE_PROBE_PATH L"/wxcvm/AdAway-Windows/releases/download/win11-latest/windows-manifest.json"
-
-/*
  * ── update state (audit item 36) ───────────────────────────────────
  * The updater had no busy flag, so every click started another check thread -
- * and those threads share s_proxy, s_proxy_mode, s_proxy_resolved,
- * s_manifest_status and s_force_check without any synchronisation: one click
- * could reset the route another click was using. The state below serialises
- * the whole pipeline; the dashboard button follows it.
+ * and update threads shared mutable HTTP route decisions with subscriptions.
+ * Update state serializes the update pipeline; HTTP route/config snapshots
+ * below are request-local so subscriptions can run independently.
  */
 #define UPDATE_STATE_IDLE        0
 #define UPDATE_STATE_CHECKING    1
@@ -180,86 +172,24 @@ static void update_fail_report(const wchar_t *stage, const wchar_t *detail,
         clipboard_set(msg);
 }
 
-/* ── proxy selection ────────────────────────────────────────────────
- * GitHub is not reachable at all on some networks: measured from the
- * maintainer's line github.com times out (21 s, no route) while
- * api.github.com answers in 1.7 s - and a local Clash-style proxy on the same
- * machine does work. WinHTTP's "automatic proxy" only honours the *system*
- * proxy setting, which is regularly switched off even while such a proxy
- * runs, so the update path picks its route itself:
- *   1. no proxy, when github.com answers directly (the normal case),
- *   2. the system proxy setting (what the dashboard always used before),
- *   3. webserver.ini [settings] proxy=host:port (manual override),
- *   4. HTTPS_PROXY / HTTP_PROXY from the environment,
- *   5. the usual local proxy ports (7890, 7891, 10809, 10808, 1080, 8888).
- * Every candidate is verified with a real HTTPS request (not just a TCP
- * connect) and the chosen route is written to webserver.log.
- *
- * This file is its own translation unit: the LOG_* macros live inside
- * webserver.c, so log through the dashboard wrapper declared in gui_win32.h.
+/* Request-local routing. Explicit INI/environment proxies are obligations,
+ * never hints: neither a failed configuration nor a network failure may
+ * cause a direct/system/local fallback. Unconfigured requests retain the
+ * legacy direct -> system -> common local proxy discovery order, using the
+ * actual request rather than a separate GitHub probe (which provided the
+ * wrong route for local subscription servers).
  */
 #define LOG_INFO(...) win32_log_line(__VA_ARGS__)
 #define LOG_WARN(...) win32_log_line(__VA_ARGS__)
 
-#define PROXY_MODE_DIRECT 0   /* straight to the internet */
-#define PROXY_MODE_AUTO   1   /* the system proxy setting (WinHTTP automatic) */
-#define PROXY_MODE_NAMED  2   /* s_proxy below */
-
-static wchar_t s_proxy[64];
-static int s_proxy_mode = PROXY_MODE_DIRECT;
-static int s_proxy_resolved;
-
-/*
- * One real HTTPS request over `access_type`/`proxy`. 1 = the request the update
- * check actually needs answered.
- *
- * It asks for the *manifest asset itself*, not github.com/robots.txt: that
- * single request covers both hosts the update really uses, because GitHub
- * answers with a 302 to release-assets.githubusercontent.com and WinHTTP
- * follows it. Probing /robots.txt only ever proved that github.com answered -
- * a route that then died on the asset host was still reported as healthy
- * (audit item 41).
- */
-static int https_probe(DWORD access_type, const wchar_t *proxy) {
-    HINTERNET session, connect, request;
-    int ok = 0;
-    session = WinHttpOpen(L"ADBlock-WebServer", WINHTTP_ACCESS_TYPE_NO_PROXY,
-                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (session == NULL) return 0;
-    WinHttpSetTimeouts(session, 2000, 2000, 2000, 3000);
-    if (access_type != WINHTTP_ACCESS_TYPE_NO_PROXY) {
-        WINHTTP_PROXY_INFO pi;
-        memset(&pi, 0, sizeof(pi));
-        pi.dwAccessType = access_type;
-        /* WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY requires both to stay NULL. */
-        pi.lpszProxy = (LPWSTR) proxy;
-        pi.lpszProxyBypass = proxy != NULL ? L"<local>" : NULL;
-        WinHttpSetOption(session, WINHTTP_OPTION_PROXY, &pi, sizeof(pi));
-    }
-    connect = WinHttpConnect(session, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
-    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    request = connect != NULL
-        ? WinHttpOpenRequest(connect, L"HEAD", UPDATE_PROBE_PATH, NULL, WINHTTP_NO_REFERER,
-                             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
-        : NULL;
-    if (request != NULL)
-        WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
-    if (request != NULL &&
-        WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                           WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-        WinHttpReceiveResponse(request, NULL)) {
-        ok = 1;
-    }
-    if (request != NULL) WinHttpCloseHandle(request);
-    if (connect != NULL) WinHttpCloseHandle(connect);
-    WinHttpCloseHandle(session);
-    return ok;
-}
-
-/* 1 when the system proxy setting alone reaches github.com. */
-static int https_probe_system(void) {
-    return https_probe(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL);
-}
+struct update_route {
+    bool explicit_proxy;
+    wchar_t proxy[UPDATE_PROXY_CAP];
+};
+static const wchar_t *const local_proxies[] = {
+    L"127.0.0.1:7890", L"127.0.0.1:7891", L"127.0.0.1:10809",
+    L"127.0.0.1:10808", L"127.0.0.1:1080", L"127.0.0.1:8888"
+};
 
 /* webserver.ini next to the exe (the dashboard writes it). */
 static int ini_path(wchar_t *out, size_t cap) {
@@ -273,164 +203,110 @@ static int ini_path(wchar_t *out, size_t cap) {
     return written > 0 && (size_t)written < cap;
 }
 
-/* [settings] proxy=... from webserver.ini ("" when unset). */
-static void proxy_from_ini(wchar_t *out, size_t cap) {
+/* A too-long setting is an error, not equivalent to an unset setting. */
+static bool read_network_setting(const wchar_t *name, wchar_t *out, DWORD cap) {
     wchar_t ini[MAX_PATH];
     out[0] = 0;
-    if (!ini_path(ini, MAX_PATH)) return;
-    GetPrivateProfileStringW(L"settings", L"proxy", L"", out, (DWORD) cap, ini);
+    if (!ini_path(ini, MAX_PATH)) return false;
+    return GetPrivateProfileStringW(L"settings", name, L"", out, cap, ini) < cap - 1;
 }
 
-/* ── optional download mirror ───────────────────────────────────────
- * Some networks cannot reach github.com or its asset hosts at all, while a
- * public GitHub accelerator (ghfast.top, gh-proxy.com, ...) can. webserver.ini
- * may therefore name one:
- *     [settings]
- *     mirror=https://ghfast.top/
- * Every github.com URL is then fetched as <mirror>/https://github.com/... .
- * A mirror cannot inject a different binary: the published SHA-256 is still
- * verified before anything is executed.
- */
-static wchar_t s_mirror_host[128];
-static int s_mirror_loaded;
-
-static void mirror_from_ini(void) {
-    wchar_t ini[MAX_PATH], raw[512];
-    if (s_mirror_loaded) return;
-    s_mirror_loaded = 1;
-    s_mirror_host[0] = 0;
-    if (!ini_path(ini, MAX_PATH)) return;
-    GetPrivateProfileStringW(L"settings", L"mirror", L"", raw, 512, ini);
-    if (raw[0] == 0) return;
-    const wchar_t *p = wcsstr(raw, L"://");
-    p = p != NULL ? p + 3 : raw;
-    wcsncpy(s_mirror_host, p, 127);
-    s_mirror_host[127] = 0;
-    for (wchar_t *q = s_mirror_host; *q != 0; q++) {
-        if (*q == L'/') {                 /* keep only "host[:port]" */
-            *q = 0;
-            break;
-        }
+static bool load_route(bool secure, struct update_route *route) {
+    wchar_t configured[512];
+    memset(route, 0, sizeof(*route));
+    if (!read_network_setting(L"proxy", configured, 512)) {
+        LOG_WARN("network: proxy setting unavailable or too long; request stopped");
+        return false;
     }
-    if (s_mirror_host[0] != 0)
-        LOG_INFO("update: release downloads go through the mirror from webserver.ini");
+    const wchar_t *value = configured;
+    if (!*value) {
+        value = _wgetenv(secure ? L"HTTPS_PROXY" : L"HTTP_PROXY");
+        if (!value || !*value) value = _wgetenv(secure ? L"HTTP_PROXY" : L"HTTPS_PROXY");
+    }
+    if (!value || !*value) return true;
+    route->explicit_proxy = true;
+    if (!update_proxy_endpoint(value, route->proxy)) {
+        LOG_WARN("network: explicit proxy invalid/unsupported; request stopped without direct fallback");
+        return false;
+    }
+    return true;
 }
 
-/* Rewrite a github.com request for the mirror; other hosts are left alone.
-   Returns the host to connect to and fills path_out. */
-static const wchar_t *mirror_map(const wchar_t *host, const wchar_t *path,
-                                 wchar_t *path_out, size_t cap) {
-    mirror_from_ini();
-    if (s_mirror_host[0] == 0) return host;
-    /*
-     * The release *asset* hosts matter as much as github.com: the manifest is a
-     * plain github.com URL, but the multi-megabyte package is served from
-     * release-assets.githubusercontent.com (or objects.githubusercontent.com
-     * for older releases), and a mirror that only rewrote github.com left the
-     * package download on the blocked host (audit item 42).
-     */
-    if (_wcsicmp(host, L"github.com") != 0 &&
-        _wcsicmp(host, L"api.github.com") != 0 &&
-        _wcsicmp(host, L"release-assets.githubusercontent.com") != 0 &&
-        _wcsicmp(host, L"objects.githubusercontent.com") != 0 &&
-        _wcsicmp(host, L"raw.githubusercontent.com") != 0)
-        return host;
-    swprintf(path_out, cap, L"/https://%ls%ls", host, path);
-    return s_mirror_host;
+static unsigned route_count(const struct update_route *route) {
+    return route->explicit_proxy ? 1u :
+        2u + (unsigned)(sizeof(local_proxies) / sizeof(local_proxies[0]));
 }
 
-/* The log wrapper is a char-based printf, and MinGW's runtime does not
-   reliably understand %ls - convert the route to UTF-8 instead. */
-static void proxy_log(const char *what, const wchar_t *proxy) {
-    char narrow[128];
-    if (WideCharToMultiByte(CP_UTF8, 0, proxy, -1, narrow, (int) sizeof(narrow),
-                            NULL, NULL) <= 0) {
-        narrow[0] = 0;
-    }
-    LOG_INFO("update: %s (%s)", what, narrow);
+/* Named route at session creation avoids a NO_PROXY session accidentally
+   surviving a failed WinHttpSetOption. Never bypass a named proxy for local
+   destinations. */
+static HINTERNET open_route(const struct update_route *route, unsigned index) {
+    DWORD access = WINHTTP_ACCESS_TYPE_NO_PROXY;
+    const wchar_t *proxy = WINHTTP_NO_PROXY_NAME;
+    if (route->explicit_proxy) {
+        if (index != 0) return NULL;
+        access = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+        proxy = route->proxy;
+    } else if (index == 1) {
+        access = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+    } else if (index > 1 && index < route_count(route)) {
+        access = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+        proxy = local_proxies[index - 2];
+    } else if (index != 0) return NULL;
+    LOG_INFO("network: route %s", route->explicit_proxy ? "explicit proxy" :
+        index == 0 ? "direct" : index == 1 ? "system" : "local proxy candidate");
+    HINTERNET session = WinHttpOpen(L"ADBlock-WebServer", access, proxy,
+                                    WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) LOG_WARN("network: route session open failed (Win32 %lu)", (unsigned long)GetLastError());
+    return session;
 }
 
-/* Remember a verified route (always NUL-terminated, whatever the length). */
-static void proxy_set(const wchar_t *value) {
-    wcsncpy(s_proxy, value, 63);
-    s_proxy[63] = 0;
-    s_proxy_mode = PROXY_MODE_NAMED;
+/* Network settings snapshot for this package only. A mirror is never used
+   for release manifests, API metadata or user subscription URLs. */
+static bool package_endpoint(const struct update_endpoint *origin,
+                             struct update_endpoint *dest) {
+    wchar_t value[512];
+    *dest = *origin;
+    if (!read_network_setting(L"mirror", value, 512)) return false;
+    if (!*value) return true;
+    struct update_endpoint mirror;
+    if (!update_mirror_endpoint(value, &mirror) ||
+        !update_mirror_request(origin, &mirror, dest)) {
+        LOG_WARN("update: invalid/non-HTTPS mirror; package request stopped");
+        return false;
+    }
+    LOG_INFO("update: release package uses configured mirror; digest is from the official feed");
+    return true;
 }
 
-static void resolve_update_proxy(void) {
-    static const wchar_t *candidates[] = {
-        L"127.0.0.1:7890", L"127.0.0.1:7891", L"127.0.0.1:10809",
-        L"127.0.0.1:10808", L"127.0.0.1:1080", L"127.0.0.1:8888"
-    };
-    wchar_t configured[64] = L"";
-    if (s_proxy_resolved) return;
-    s_proxy_resolved = 1;
-    s_proxy_mode = PROXY_MODE_DIRECT;
-    s_proxy[0] = 0;
-    /* 1) direct: the common case, one quick probe. */
-    if (https_probe(WINHTTP_ACCESS_TYPE_NO_PROXY, NULL)) {
-        /* Logged even on success: the route a check used is the first thing
-           anyone asks about when an update fails, and this line used to be
-           missing for the direct case. */
-        LOG_INFO("update: github.com is reachable directly");
-        return;
-    }
-    LOG_INFO("update: github.com is not reachable directly, looking for a proxy");
-    /* 2) the system proxy setting, i.e. exactly what earlier versions used. */
-    if (https_probe_system()) {
-        s_proxy_mode = PROXY_MODE_AUTO;
-        LOG_INFO("update: using the system proxy setting");
-        return;
-    }
-    /* 3) manual override. */
-    proxy_from_ini(configured, 64);
-    if (configured[0] != 0 && https_probe(WINHTTP_ACCESS_TYPE_NAMED_PROXY, configured)) {
-        proxy_set(configured);
-        proxy_log("using the proxy from webserver.ini", s_proxy);
-        return;
-    }
-    /* 4) environment (HTTPS_PROXY / HTTP_PROXY). */
-    {
-        const wchar_t *env = _wgetenv(L"HTTPS_PROXY");
-        if (env == NULL || env[0] == 0) env = _wgetenv(L"HTTP_PROXY");
-        if (env != NULL && env[0] != 0) {
-            const wchar_t *p = wcsstr(env, L"://");
-            wchar_t candidate[64] = L"";
-            p = p != NULL ? p + 3 : env;
-            wcsncpy(candidate, p, 63);
-            candidate[63] = 0;
-            size_t n = wcslen(candidate);
-            while (n > 0 && candidate[n - 1] == L'/') candidate[--n] = 0;
-            if (candidate[0] != 0 &&
-                https_probe(WINHTTP_ACCESS_TYPE_NAMED_PROXY, candidate)) {
-                proxy_set(candidate);
-                proxy_log("using the proxy from the environment", s_proxy);
-                return;
-            }
-        }
-    }
-    /* 5) the usual local proxy ports. */
-    for (int i = 0; i < (int) (sizeof(candidates) / sizeof(candidates[0])); i++) {
-        if (https_probe(WINHTTP_ACCESS_TYPE_NAMED_PROXY, candidates[i])) {
-            proxy_set(candidates[i]);
-            proxy_log("using a detected local proxy", s_proxy);
-            return;
-        }
-    }
-    LOG_WARN("update: no working proxy found - downloads will use a direct connection");
+/* Synchronous WinHTTP may consume several per-stage timeouts in one call.
+   Bound each blocking operation by the time left and reject late success.
+   This is a completion deadline, not a promise of hard cancellation. */
+static bool request_timeouts(HINTERNET h, unsigned long long start, unsigned budget) {
+    unsigned left = update_remaining_ms(GetTickCount64(), start, budget);
+    if (!left) return false;
+    int quick = (int)(left < 15000u ? left : 15000u);
+    int send = (int)(left < 20000u ? left : 20000u);
+    int recv = (int)(left < 45000u ? left : 45000u);
+    return WinHttpSetTimeouts(h, quick, quick, send, recv) != 0;
 }
 
-/* Apply the resolved route to a freshly opened WinHTTP session. */
-static void apply_update_proxy(HINTERNET session) {
-    WINHTTP_PROXY_INFO pi;
-    resolve_update_proxy();
-    if (s_proxy_mode == PROXY_MODE_DIRECT) return;
-    memset(&pi, 0, sizeof(pi));
-    pi.dwAccessType = s_proxy_mode == PROXY_MODE_AUTO ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
-                                                      : WINHTTP_ACCESS_TYPE_NAMED_PROXY;
-    pi.lpszProxy = s_proxy_mode == PROXY_MODE_AUTO ? NULL : s_proxy;
-    pi.lpszProxyBypass = s_proxy_mode == PROXY_MODE_AUTO ? NULL : L"<local>";
-    WinHttpSetOption(session, WINHTTP_OPTION_PROXY, &pi, sizeof(pi));
+static bool strict_redirects(HINTERNET request) {
+    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    return WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)) != 0;
+}
+
+/* Metadata is trusted only from an authenticated GitHub HTTPS endpoint,
+   including the official signed asset redirect. Reject an unexpected final
+   authority before reading a byte of the manifest/API response. */
+static bool official_response(HINTERNET request) {
+    wchar_t url[UPDATE_HOST_CAP + UPDATE_PATH_CAP + 32] = L"";
+    DWORD size = sizeof(url);
+    struct update_endpoint e;
+    return WinHttpQueryOption(request, WINHTTP_OPTION_URL, url, &size) &&
+           size >= sizeof(wchar_t) && size < sizeof(url) &&
+           wmemchr(url, 0, sizeof(url) / sizeof(url[0])) != NULL &&
+           update_endpoint_parse(url, &e) && update_official_endpoint(&e);
 }
 
 /* ── helpers ──────────────────────────────────────────────────── */
@@ -479,11 +355,10 @@ static char *http_get(const wchar_t *host, const wchar_t *path, size_t *out_len,
  * fine. Fix: (1) the fixed tag win11-latest always carries
  * windows-manifest.json, fetched as a plain release download (no API at all);
  * (2) if that is unreachable, the API answer is cached on disk - a successful
- * one is reused for UPDATE_CACHE_TTL_SEC and a 403/429 is not repeated before
- * UPDATE_COOLDOWN_SEC. */
+ * metadata is checked live before offering an installation; a 403/429
+ * is not repeated before UPDATE_COOLDOWN_SEC. */
 #define UPDATE_MANIFEST_HOST L"github.com"
 #define UPDATE_MANIFEST_PATH L"/wxcvm/AdAway-Windows/releases/download/win11-latest/windows-manifest.json"
-#define UPDATE_CACHE_TTL_SEC   (6u * 3600u)
 #define UPDATE_COOLDOWN_SEC    (30u * 60u)
 
 struct update_cache {
@@ -504,7 +379,7 @@ static void update_cache_path(char *out, size_t cap) {
     if (slash) *slash = 0;
     char dir[MAX_PATH * 3] = "";
     WideCharToMultiByte(CP_UTF8, 0, exe, -1, dir, sizeof(dir), NULL, NULL);
-    snprintf(out, cap, "%s/resources/update_cache-%d-%d-%s-%s.json", dir, update_include_preview(), update_portable_mode(), ADBLOCK_APP_VERSION, ADBLOCK_UPDATE_BUILD);
+    snprintf(out, cap, "%s/resources/update_cache-official-v2-%d-%d-%s-%s.json", dir, update_include_preview(), update_portable_mode(), ADBLOCK_APP_VERSION, ADBLOCK_UPDATE_BUILD);
 }
 
 static bool update_cache_load(struct update_cache *c) {
@@ -667,9 +542,6 @@ static int manifest_channel_check(struct release_pick *p, DWORD *status, int pre
                                 3, "manifest");
     if (status) *status = st;
     if (!json) {
-        /* The route may have gone stale (proxy started/stopped since the
-           probe); re-resolve it on the next attempt. */
-        s_proxy_resolved = 0;
         return -1;
     }
     int valid = update_feed_manifest(json, preview, NULL, p);
@@ -693,83 +565,92 @@ static int manifest_check(struct release_pick *pick, DWORD *status) {
     return stable;
 }
 
-/* HTTP(S) GET (system proxy aware, follows redirects). Caller frees. */
+/* Official metadata: directly authenticated HTTPS, regardless of configured
+   package mirror. Caller frees the complete bounded response. */
 static char *http_get(const wchar_t *host, const wchar_t *path, size_t *out_len,
                       DWORD *out_status) {
 #ifdef UPDATE_FEED_TEST_HTTP
     return update_fixture_get(host, path, out_len, out_status);
 #else
-    HINTERNET session = NULL, connect = NULL, request = NULL;
-    char *body = NULL;
-    size_t total = 0, cap = 0;
-    DWORD status = 0, slen = sizeof(status);
-    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    wchar_t mapped[1200];
-    const wchar_t *connect_host = mirror_map(host, path, mapped, 1200);
-    const wchar_t *connect_path = connect_host == host ? path : mapped;
-
-    session = WinHttpOpen(L"ADBlock-WebServer", WINHTTP_ACCESS_TYPE_NO_PROXY,
-                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) return NULL;
-    apply_update_proxy(session);
-    WinHttpSetTimeouts(session, 8000, 8000, 10000, 30000);
-    connect = WinHttpConnect(session, connect_host, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!connect) goto done;
-    request = WinHttpOpenRequest(connect, L"GET", connect_path, NULL, WINHTTP_NO_REFERER,
-                                 WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    if (!request) goto done;
-    WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
-    if (!WinHttpSendRequest(request,
-                            L"User-Agent: ADBlock-WebServer\r\nAccept: application/vnd.github+json\r\n",
-                            (DWORD) -1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0))
-        goto done;
-    if (!WinHttpReceiveResponse(request, NULL)) goto done;
-    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX))
-        goto done;
-    if (out_status) *out_status = status;   /* tell "403 rate limit" from "no update" */
-    if (status != 200) goto done;
-    /*
-     * A truncated body must not look like a complete answer (audit item 45):
-     * the old loop broke on a read error and still returned whatever had
-     * arrived, so half a JSON document was parsed as a manifest. Both failure
-     * kinds mark the result as failed now.
-     */
-    int read_error = 0;
-    unsigned long long declared = 0;
-    DWORD declared_size = (DWORD) sizeof(declared);
-    WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &declared, &declared_size,
-                        WINHTTP_NO_HEADER_INDEX);
-    for (;;) {
-        DWORD avail = 0, read = 0;
-        if (!WinHttpQueryDataAvailable(request, &avail)) { read_error = 1; break; }
-        if (avail == 0) break;                      /* clean end of body */
-        if (total + avail + 1 > UPDATE_MAX_BYTES) { read_error = 1; break; }
-        if (total + avail + 1 > cap) {
-            size_t want = (total + avail + 1) * 2;
-            char *grown = (char *) realloc(body, want);
-            if (!grown) { free(body); body = NULL; goto done; }
-            body = grown;
-            cap = want;
+    struct update_endpoint endpoint;
+    struct update_route route;
+    wchar_t url[UPDATE_HOST_CAP + UPDATE_PATH_CAP + 16];
+    int url_n = swprintf(url, sizeof(url) / sizeof(url[0]), L"https://%ls%ls", host, path);
+    if (out_status) *out_status = 0;
+    if (out_len) *out_len = 0;
+    if (url_n < 0 || (size_t)url_n >= sizeof(url) / sizeof(url[0]) ||
+        !update_endpoint_parse(url, &endpoint) ||
+        !update_official_endpoint(&endpoint) || !load_route(true, &route)) return NULL;
+    unsigned long long start = GetTickCount64();
+    const unsigned budget = 120000u;
+    for (unsigned index = 0; index < route_count(&route); ++index) {
+        HINTERNET session = NULL, connect = NULL, request = NULL;
+        char *body = NULL;
+        size_t total = 0, cap = 0;
+        DWORD status = 0, slen = sizeof(status), declared = 0;
+        DWORD declared_size = sizeof(declared);
+        if (!update_remaining_ms(GetTickCount64(), start, budget)) break;
+        session = open_route(&route, index);
+        if (!session || !request_timeouts(session, start, budget)) goto done;
+        connect = WinHttpConnect(session, endpoint.host, (INTERNET_PORT)endpoint.port, 0);
+        if (!connect) goto done;
+        request = WinHttpOpenRequest(connect, L"GET", endpoint.path, NULL, WINHTTP_NO_REFERER,
+                                     WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (!request || !strict_redirects(request) ||
+            !request_timeouts(request, start, budget)) goto done;
+        if (!WinHttpSendRequest(request,
+                                L"User-Agent: ADBlock-WebServer\r\nAccept: application/vnd.github+json\r\n",
+                                (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+            !request_timeouts(request, start, budget) ||
+            !WinHttpReceiveResponse(request, NULL) ||
+            !official_response(request)) goto done;
+        if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX))
+            goto done;
+        if (out_status) *out_status = status;
+        if (status != 200) goto done;
+        WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &declared, &declared_size,
+                            WINHTTP_NO_HEADER_INDEX);
+        int read_error = declared > UPDATE_MAX_BYTES;
+        while (!read_error) {
+            DWORD avail = 0, read = 0;
+            if (!request_timeouts(request, start, budget) ||
+                !WinHttpQueryDataAvailable(request, &avail)) { read_error = 1; break; }
+            if (!avail) break;
+            if (avail > UPDATE_MAX_BYTES - total) { read_error = 1; break; }
+            if (total + avail + 1 > cap) {
+                size_t want = (total + avail + 1) * 2;
+                char *grown = (char *)realloc(body, want);
+                if (!grown) { read_error = 1; break; }
+                body = grown;
+                cap = want;
+            }
+            if (!request_timeouts(request, start, budget) ||
+                !WinHttpReadData(request, body + total, avail, &read) || !read || read > avail) {
+                read_error = 1; break;
+            }
+            total += read;
         }
-        if (!WinHttpReadData(request, body + total, avail, &read)) { read_error = 1; break; }
-        if (read == 0) { read_error = 1; break; }
-        total += read;
-    }
-    if (read_error || (declared > 0 && total < declared)) {
-        free(body);
-        body = NULL;
-    } else if (body) {
-        body[total] = 0;
-        if (out_len) *out_len = total;
-    }
+        if (read_error || (declared > 0 && total != declared) ||
+            !update_remaining_ms(GetTickCount64(), start, budget)) {
+            free(body);
+            body = NULL;
+        } else if (body) {
+            body[total] = 0;
+            if (out_len) *out_len = total;
+        }
 done:
-    if (request) WinHttpCloseHandle(request);
-    if (connect) WinHttpCloseHandle(connect);
-    if (session) WinHttpCloseHandle(session);
-    if (body == NULL) log_http_failure(host, path, status);
-    return body;
+        if (!body) log_http_failure(host, path, status);
+        if (request) WinHttpCloseHandle(request);
+        if (connect) WinHttpCloseHandle(connect);
+        if (session) WinHttpCloseHandle(session);
+        if (body) return body;
+        /* A real official HTTP response is not an unknown route: do not
+           retry over other automatic routes to circumvent a server status. */
+        if (status) break;
+    }
+    return NULL;
 #endif
 }
 
@@ -839,22 +720,16 @@ static void post_progress(int percent) {
  * This is the step that decides whether "update" works at all on a slow line.
  * Measured from the maintainer's network GitHub's asset CDN delivered ~16 KB/s,
  * i.e. four minutes for the 4 MB portable package; the old code opened a fresh
- * connection, always wrote from byte zero and gave up on the first stall, so a
- * slow line ended in "download failed" no matter how often the user retried.
- * Now a partial file is kept and continued with a Range request (the CDN does
- * answer 206 for those), with up to UPDATE_DOWNLOAD_ATTEMPTS tries, 20 s
- * connect / 120 s receive timeouts and a percentage in the dashboard instead of
- * a frozen status line. The caller still verifies the published SHA-256 of the
- * finished file, so a resumed download is never trusted on size alone.
+ * connection, always wrote from byte zero and gave up on the first stall. The
+ * release package still supports Range resume, with a measured time budget and
+ * percentage. A subscription is a fresh, independently bounded request and
+ * never publishes a partial response. The caller verifies release SHA-256.
  */
 #define UPDATE_DOWNLOAD_ATTEMPTS 5
 /*
- * Whole-download budget. The retry loop alone is bounded (5 x 45 s stall
- * timeout), but a link that trickles a byte at a time can keep "making
- * progress" forever; this caps the total so the caller can move on to the API
- * asset endpoint - which answers on exactly the networks where the release
- * download host does not - instead of leaving the dashboard stuck on
- * "下载中…" with the 检查更新 button disabled.
+ * Completion budget. Each synchronous WinHTTP operation uses the remaining
+ * time (bounded by its per-operation cap), and late results are rejected.
+ * Name resolution, redirects and network stack delays may still finish late.
  * Measured on the affected machine: 5.3 MB in 34 s, so 8 minutes is generous.
  */
 #define UPDATE_DOWNLOAD_BUDGET_MS 480000u
@@ -866,7 +741,7 @@ static void post_progress(int percent) {
  * unreadable. Convert to UTF-8 and print with %s instead.
  */
 static const char *narrow_path(const wchar_t *path) {
-    static char buf[1400];
+    static _Thread_local char buf[1400];
     buf[0] = 0;
     if (path != NULL)
         WideCharToMultiByte(CP_UTF8, 0, path, -1, buf, (int) sizeof(buf), NULL, NULL);
@@ -874,139 +749,122 @@ static const char *narrow_path(const wchar_t *path) {
 }
 
 static int http_download_to_file_limit(const wchar_t *url, const wchar_t *file,
-                                 const wchar_t *extra_headers, unsigned long long max_bytes, unsigned budget_ms, bool resume) {
-    wchar_t host[256] = L"", path[1024] = L"", mapped[1200] = L"";
-    const wchar_t *p = wcsstr(url, L"://");
-    p = p ? p + 3 : url;
-    const wchar_t *slash = wcschr(p, L'/');
-    if (!slash) return 0;
-    size_t hostlen = (size_t) (slash - p);
-    if (hostlen == 0 || hostlen >= 256) return 0;
-    wcsncpy(host, p, hostlen);
-    host[hostlen] = 0;
-    wcsncpy(path, slash, 1023);
-    path[1023] = 0;
-    const wchar_t *connect_host = mirror_map(host, path, mapped, 1200);
-    const wchar_t *connect_path = connect_host == host ? path : mapped;
-
-    unsigned long long have = resume ? partial_size(file) : 0;
-    if (!max_bytes || !budget_ms || have > max_bytes) return 0;
+                                 const wchar_t *extra_headers, unsigned long long max_bytes,
+                                 unsigned budget_ms, bool package) {
+    struct update_endpoint origin, endpoint;
+    struct update_route route;
+    if (!file || !*file || !max_bytes || !budget_ms ||
+        !update_endpoint_parse(url, &origin)) return 0;
+    endpoint = origin;
+    /* Only release bytes (which must pass the independent official SHA-256)
+       can use a package mirror or resume an unverified partial file. */
+    if (package && (!update_official_endpoint(&origin) ||
+                    !package_endpoint(&origin, &endpoint))) return 0;
+    if (!load_route(origin.secure, &route)) return 0;
+    unsigned long long have = package ? partial_size(file) : 0;
+    if (have > max_bytes) return 0;
     unsigned long long started = GetTickCount64();
-    for (int attempt = 1; attempt <= UPDATE_DOWNLOAD_ATTEMPTS; attempt++) {
-        if (GetTickCount64() - started > budget_ms) {
-            win32_log_line("update: download budget of %u s exhausted (%llu bytes on disk) "
-                           "- trying the fallback endpoint",
-                           (unsigned) (budget_ms / 1000), have);
+    unsigned index = 0, retries = 0, attempt = 0;
+    while (index < route_count(&route) && retries < UPDATE_DOWNLOAD_ATTEMPTS) {
+        if (!update_remaining_ms(GetTickCount64(), started, budget_ms)) {
+            LOG_WARN("network: download budget exhausted (%llu bytes on disk)", have);
             break;
         }
+        ++attempt;
         HINTERNET session = NULL, connect = NULL, request = NULL;
         FILE *out = NULL;
-        unsigned long long declared = 0;
+        DWORD status = 0, slen = sizeof(status), declared = 0, clen_size = sizeof(declared);
         int complete = 0;
-
-        session = WinHttpOpen(L"ADBlock-WebServer", WINHTTP_ACCESS_TYPE_NO_PROXY,
-                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        if (session == NULL) return 0;
-        apply_update_proxy(session);
-        WinHttpSetTimeouts(session, 15000, 15000, 20000, 45000);
-        connect = WinHttpConnect(session, connect_host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+        bool received = false;
+        session = open_route(&route, index);
+        if (!session || !request_timeouts(session, started, budget_ms)) goto cleanup;
+        connect = WinHttpConnect(session, endpoint.host, (INTERNET_PORT)endpoint.port, 0);
         request = connect != NULL
-            ? WinHttpOpenRequest(connect, L"GET", connect_path, NULL, WINHTTP_NO_REFERER,
-                                 WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
+            ? WinHttpOpenRequest(connect, L"GET", endpoint.path, NULL, WINHTTP_NO_REFERER,
+                                 WINHTTP_DEFAULT_ACCEPT_TYPES, endpoint.secure ? WINHTTP_FLAG_SECURE : 0)
             : NULL;
-        if (request != NULL) {
-            DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-            wchar_t hdrs[512] = L"";
-            WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
-            if (have > 0) swprintf(hdrs, 512, L"Range: bytes=%llu-\r\n", have);
-            if (extra_headers != NULL && extra_headers[0] != 0) {
-                size_t n = wcslen(hdrs);
-                if (n < 480) wcsncat(hdrs + n, extra_headers, 511 - n);
-            }
-            if (WinHttpSendRequest(request, hdrs[0] ? hdrs : WINHTTP_NO_ADDITIONAL_HEADERS,
-                                   hdrs[0] ? (DWORD) -1L : 0,
-                                   WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                WinHttpReceiveResponse(request, NULL)) {
-                DWORD status = 0, slen = sizeof(status);
-                DWORD clen_size = sizeof(declared);
-                WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX);
-                WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, &declared, &clen_size,
-                                    WINHTTP_NO_HEADER_INDEX);
-                /* The download path used to say only "incomplete (0 bytes)",
-                   which hid whether the server refused the request or the file
-                   could not be opened at all. */
-                win32_log_line("update: download HTTP %lu, Content-Length %llu, "
-                               "resuming from %llu, target %s",
-                               (unsigned long) status, declared, have, narrow_path(file));
-                /* A server that ignores our Range header restarts the file. */
-                if (status == 200) have = 0;
-                /*
-                 * 416 = "nothing beyond what you already hold". That happens
-                 * when an earlier attempt already fetched the whole file (for
-                 * example the app was closed before it could be verified).
-                 * Treating it as a failure made the updater retry five times
-                 * and give up on a package it already had; hand it to the
-                 * SHA-256 check instead, which is the real judge.
-                 */
-                if (resume && status == 416 && have > 0) complete = 1;
-                if ((status == 200 || (resume && status == 206)) &&
-                    have + declared <= (unsigned long long) max_bytes) {
-                    out = _wfopen(file, have > 0 ? L"ab" : L"wb");
-                    if (out != NULL) {
-                    } else {
-                        win32_log_line("update: cannot open %s for writing (Win32 error %lu)",
-                                       narrow_path(file), (unsigned long) GetLastError());
-                    }
-                    if (out != NULL) {
-                        /* When the server omits Content-Length, "have" alone has
-                           to represent the total, so a clean EOF means done. */
-                        unsigned long long total = declared > 0 ? have + declared : 0;
-                        int io_ok = 1;
-                        for (;;) {
-                            DWORD avail = 0, read = 0;
-                            char buffer[65536];
-                            if (!WinHttpQueryDataAvailable(request, &avail)) { io_ok = 0; break; }
-                            if (avail == 0) break;
-                            if (avail > sizeof(buffer)) avail = (DWORD) sizeof(buffer);
-                            if (!WinHttpReadData(request, buffer, avail, &read) || read == 0) { io_ok = 0; break; }
-                            have += read;
-                            if (have > (unsigned long long) max_bytes ||
-                                fwrite(buffer, 1, read, out) != read) { io_ok = 0; break; }
-                            if (total > 0) post_progress((int) (have * 100ULL / total));
-                            /* Trickling link guard - see budget_ms. */
-                            if (GetTickCount64() - started > budget_ms) {
-                                io_ok = 0;
-                                break;
-                            }
-                        }
-                        complete = io_ok && (declared == 0 || have >= total);
-                    }
-                }
-            }
+        if (!request || !strict_redirects(request) ||
+            !request_timeouts(request, started, budget_ms)) goto cleanup;
+        wchar_t hdrs[512] = L"";
+        if (have > 0 && swprintf(hdrs, 512, L"Range: bytes=%llu-\r\n", have) < 0) goto cleanup;
+        if (extra_headers && *extra_headers) {
+            if (wcslen(hdrs) + wcslen(extra_headers) >= 512) goto cleanup;
+            wcscat(hdrs, extra_headers);
         }
-        if (out != NULL && fclose(out) != 0) complete = 0;
-        if (request != NULL) WinHttpCloseHandle(request);
-        if (connect != NULL) WinHttpCloseHandle(connect);
-        WinHttpCloseHandle(session);
-
-        if (complete) {
-            post_progress(100);
-            win32_log_line("update: package downloaded (%llu bytes, attempt %d)",
-                           have, attempt);
+        if (!WinHttpSendRequest(request, hdrs[0] ? hdrs : WINHTTP_NO_ADDITIONAL_HEADERS,
+                               hdrs[0] ? (DWORD)-1L : 0,
+                               WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+            !request_timeouts(request, started, budget_ms) ||
+            !WinHttpReceiveResponse(request, NULL) ||
+            !request_timeouts(request, started, budget_ms) ||
+            !WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX))
+            goto cleanup;
+        received = true;
+        bool has_length = WinHttpQueryHeaders(request,
+                                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &declared, &clen_size,
+                                WINHTTP_NO_HEADER_INDEX) != 0;
+        LOG_INFO("network: download HTTP %lu, Content-Length %lu, resuming from %llu",
+                 (unsigned long)status, (unsigned long)declared, have);
+        if (status == 200) have = 0;
+        /* 416 only returns existing bytes to the separately verified update
+           installer; a subscription never trusts Range or a partial output. */
+        if (package && status == 416 && have > 0) complete = 1;
+        if ((status == 200 || (package && status == 206 && have > 0)) &&
+            (!has_length || declared <= max_bytes - have)) {
+            out = _wfopen(file, have > 0 ? L"ab" : L"wb");
+            if (!out) {
+                LOG_WARN("network: cannot open output for writing (Win32 %lu)",
+                         (unsigned long)GetLastError());
+                goto cleanup;
+            }
+            unsigned long long total = has_length ? have + declared : 0;
+            int io_ok = 1;
+            for (;;) {
+                DWORD avail = 0, read = 0;
+                char buffer[65536];
+                if (!request_timeouts(request, started, budget_ms) ||
+                    !WinHttpQueryDataAvailable(request, &avail)) { io_ok = 0; break; }
+                if (!avail) break;
+                if (avail > sizeof(buffer)) avail = (DWORD)sizeof(buffer);
+                if (!request_timeouts(request, started, budget_ms) ||
+                    !WinHttpReadData(request, buffer, avail, &read) || !read || read > avail ||
+                    read > max_bytes - have || fwrite(buffer, 1, read, out) != read) {
+                    io_ok = 0; break;
+                }
+                have += read;
+                if (package && total > 0) post_progress(have >= total ? 100 : (int)(have * 100ULL / total));
+            }
+            complete = io_ok && (!has_length || have == total);
+        }
+cleanup:
+        if (out && fclose(out) != 0) complete = 0;
+        if (request) WinHttpCloseHandle(request);
+        if (connect) WinHttpCloseHandle(connect);
+        if (session) WinHttpCloseHandle(session);
+        if (complete && update_remaining_ms(GetTickCount64(), started, budget_ms)) {
+            if (package) post_progress(100);
+            LOG_INFO("network: download complete (%llu bytes, attempt %u)", have, attempt);
             return 1;
         }
-        /* Keep whatever arrived and try to continue it after a short pause. */
-        have = resume ? partial_size(file) : 0;
-        win32_log_line("update: download attempt %d/%d incomplete (%llu bytes on disk)",
-                       attempt, UPDATE_DOWNLOAD_ATTEMPTS, have);
-        if (attempt < UPDATE_DOWNLOAD_ATTEMPTS) Sleep(1000 * attempt);
+        have = package ? partial_size(file) : 0;
+        /* If the request actually reached an HTTP origin, preserve its route
+           when retrying a transient response/read failure. Before any reply,
+           test the next unconfigured route instead of repeatedly contacting
+           the same unavailable proxy. Explicit proxy routes can only retry
+           themselves. */
+        if (!received && !route.explicit_proxy) ++index;
+        else ++retries;
+        if (received && status >= 400 && status < 500 &&
+            status != 408 && status != 429 && status != 416) break;
+        unsigned left = update_remaining_ms(GetTickCount64(), started, budget_ms);
+        if (left && index < route_count(&route) && retries < UPDATE_DOWNLOAD_ATTEMPTS) {
+            unsigned delay = 1000u * (retries ? retries : 1u);
+            Sleep(left < delay ? left : delay);
+        }
     }
-    post_progress(-1);   /* -1 = give up (dashboard clears the percentage) */
-    /* A failed download also invalidates the route decision: the proxy may have
-       been started or stopped since it was probed. */
-    s_proxy_resolved = 0;
+    if (package) post_progress(-1);
     return 0;
 }
 
@@ -1090,11 +948,12 @@ static DWORD WINAPI check_thread(LPVOID param) {
         struct update_cache c;
         bool have = update_cache_load(&c);
         DWORD now = (DWORD) (GetTickCount64() / 1000ULL);
-        bool fresh = !force && have && c.rc >= 0 &&
-                     (now - c.checked_at) < UPDATE_CACHE_TTL_SEC;
-        bool cooling = !force && have && (c.status == 403 || c.status == 429) &&
+        /* An unreachable official authority cannot authorize a new automatic
+           installation using an old on-disk offer. Cache only the rate-limit
+           cooldown; positive offers require current authenticated metadata. */
+        bool cooling = !force && have && c.rc < 0 && (c.status == 403 || c.status == 429) &&
                        (now - c.checked_at) < UPDATE_COOLDOWN_SEC;
-        if (fresh || cooling) {
+        if (cooling) {
             st = c.status;
             rc = c.rc;
             utf8_to_wide(c.tag, tag, 128);
@@ -1152,7 +1011,7 @@ static DWORD WINAPI check_thread(LPVOID param) {
             if (s_manifest_status == 0)
                 swprintf(s_check_error, 192,
                          L"更新清单下载失败（网络/代理），GitHub 接口也已限流（HTTP %lu）；"
-                         L"稍后重试，或在 webserver.ini 里加 proxy= / mirror=",
+                         L"稍后重试，或在 webserver.ini 里配置可访问官方清单的 proxy=",
                          (unsigned long) st);
             else
                 swprintf(s_check_error, 192,
@@ -1165,7 +1024,7 @@ static DWORD WINAPI check_thread(LPVOID param) {
         } else {
             swprintf(s_check_error, 192,
                      L"无法连接 GitHub（清单 HTTP %lu）：可在 webserver.ini 写 "
-                     L"proxy=127.0.0.1:7890 或 mirror=https://ghfast.top/，详见 webserver.log",
+                     L"proxy=127.0.0.1:7890；镜像仅能加速已获官方摘要的更新包，详见 webserver.log",
                      (unsigned long) s_manifest_status);
         }
     } else {
@@ -1185,11 +1044,8 @@ static void update_check_start(HWND hwnd, int background) {
 #endif
     /*
      * One pipeline at a time: a second click while a check (or a download) is
-     * running is ignored instead of starting a competing thread. The state is
-     * claimed FIRST: the route resets below used to run before it, so a click
-     * that was then ignored still cleared s_proxy_resolved / s_mirror_loaded
-     * out from under the download that was already running - exactly what the
-     * comment at the top of this file says must not happen.
+     * running is ignored instead of starting a competing thread. HTTP route
+     * settings are request-local.
      */
     if (InterlockedCompareExchange(&s_update_state, UPDATE_STATE_CHECKING,
                                    UPDATE_STATE_IDLE) != UPDATE_STATE_IDLE) {
@@ -1208,8 +1064,6 @@ static void update_check_start(HWND hwnd, int background) {
      * silently answers from a cached failure is indistinguishable from "the
      * update check is broken".
      */
-    s_proxy_resolved = 0;
-    s_mirror_loaded = 0;
     s_force_check = !background;
     s_background_check = background;
     /*
@@ -1481,7 +1335,8 @@ static void update_temp_file(const wchar_t *temp, DWORD pid, DWORD stamp,
    second, differently-behaving one. */
 int adblock_http_download(const wchar_t *url, const wchar_t *file) {
     if (url == NULL || file == NULL || url[0] == 0 || file[0] == 0) return 0;
-    return http_download_to_file(url, file, NULL);
+    return adblock_http_download_bounded(url, file, UPDATE_DOWNLOAD_MAX_BYTES,
+                                         UPDATE_DOWNLOAD_BUDGET_MS);
 }
 
 int adblock_http_download_bounded(const wchar_t *url, const wchar_t *file, unsigned long long max_bytes, unsigned budget_ms) {
@@ -1582,7 +1437,7 @@ static DWORD WINAPI apply_thread(LPVOID param) {
     }
     if (!got) {
         if (MessageBoxW(NULL,
-                        L"下载更新失败：已重试 5 次并尝试断点续传，仍无法从 GitHub 的下载服务器取回更新包。\n\n"
+                        L"下载更新失败：在时间预算内未能取回完整更新包。\n\n"
                         L"已经下载的部分会保留，下次点“检查更新”会从中断处继续，不会从头开始。\n"
                         L"提示：这条线路到 GitHub 资源节点可能只有十几 KB/s，4 MB 的包需要几分钟；\n"
                         L"如果一直失败，请检查代理设置，或改用浏览器手动下载。\n\n"
@@ -1750,7 +1605,7 @@ portable_fallback:
               (info->alt_api_url[0] &&
                http_download_to_file(info->alt_api_url, altfile,
                                      L"Accept: application/octet-stream\r\n")))) {
-            update_fail_report(L"下载便携包", L"便携包取不回来（已重试 5 次）。",
+            update_fail_report(L"下载便携包", L"便携包在时间预算内未能下载完成。",
                                L"可到 Releases 页面手动下载 zip 覆盖安装。");
             DeleteFileW(altfile);
             InterlockedExchange(&s_update_state, UPDATE_STATE_IDLE);
@@ -2014,7 +1869,14 @@ void update_apply_async(HWND hwnd, const struct update_info *info) {
     MessageBoxW(hwnd, L"预览版请从 GitHub 预览 Release 手动更新。", L"ADBlock Preview", MB_OK | MB_ICONINFORMATION);
     return;
 #endif
-    if (info && wcsncmp(info->tag, L"progress-win-", 13) == 0 && !update_include_preview()) return;
+    if (!info || (wcsncmp(info->tag, L"progress-win-", 13) == 0 && !update_include_preview())) return;
+    /* Never retrieve mirror bytes for an offer without an independently
+       obtained digest. Feed parsing and the live official check create the
+       offer; this is defense in depth at the execution boundary. */
+    if (!update_digest_shape(info->sha256)) {
+        LOG_WARN("update: offer missing valid independent SHA-256; refusing download");
+        return;
+    }
     if (InterlockedCompareExchange(&s_update_state, UPDATE_STATE_DOWNLOADING,
                                    UPDATE_STATE_IDLE) != UPDATE_STATE_IDLE) {
         win32_log_line("update: refusing to start a second download (state=%d)",
@@ -2033,6 +1895,11 @@ void update_apply_async(HWND hwnd, const struct update_info *info) {
         return;
     }
     *copy = *info;
+    if (!update_digest_shape(copy->alt_sha256)) {
+        copy->alt_url[0] = 0;
+        copy->alt_api_url[0] = 0;
+        copy->alt_sha256[0] = 0;
+    }
     HANDLE th = CreateThread(NULL, 0, apply_thread, (LPVOID) copy, 0, NULL);
     if (th == NULL) {
         win32_log_line("update: could not start the download thread (Win32 error %lu)",

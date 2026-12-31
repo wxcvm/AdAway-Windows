@@ -34,6 +34,7 @@ result = r'''
 '''
 for name in ('HIST_MAX', 'LISTENER_MAX_GUI', 'GUI_APP_MAX', 'GUI_QLOG_MAX', 'GUI_TOP_MAX'):
     result += re.search(r'^#define ' + name + r'\s+\d+', source, re.M).group(0) + '\n'
+result += re.search(r'^#define ADBLOCK_CA_SHA_CAP\s+\d+', (root / 'ca_identity.h').read_text(encoding='utf-8'), re.M).group(0) + '\n'
 for name in ('listener_info', 'histogram', 'app_row', 'qlog_row', 'top_row', 'snapshot'):
     result += extract('struct ' + name + ' {') + ';\n'
 result += extract('static void snapshot_copy_log(') + '\n'
@@ -123,6 +124,12 @@ int main(void) {
     /* Counters, last active row, and count changes still publish promptly. */
     initial(); incoming=previous; incoming.tls_failures++;
     CHECK(snapshot_publish(&previous,&incoming,5,5));
+    /* Active CA identity changes must publish even when counters are unchanged. */
+    initial(); incoming=previous;
+    memset(previous.active_ca_sha256,'a',ADBLOCK_CA_SHA_CAP-1);
+    memset(incoming.active_ca_sha256,'b',ADBLOCK_CA_SHA_CAP-1);
+    CHECK(snapshot_publish(&previous,&incoming,5,5));
+    CHECK(previous.active_ca_sha256[0]=='b');
     initial(); incoming=previous; incoming.qlog[0].status=204;
     CHECK(snapshot_publish(&previous,&incoming,5,5));
     CHECK(previous.qlog[0].status==204);

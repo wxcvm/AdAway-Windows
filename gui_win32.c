@@ -36,6 +36,7 @@
 
 #include <openssl/x509.h>
 #include <openssl/pem.h>
+#include "ca_rotation_files.h"
 
 #include "gui_win32.h"
 #include "restart_win32.h"
@@ -49,12 +50,14 @@
 #define IDC_TRANSPORT_PROBE 1301
 #include "windows_network_inventory_win32.h"
 #include "subscription_update_win32.h"
+#include "subscription_result_text.h"
 #include "subscription_settings_win32.h"
 #include "policy_settings_win32.h"
 #include "subscription_display_win32.h"
 #include "listener_conflict_win32.h"
 #include "managed_listener_address_win32.h"
 #include "listener_restore_wait.h"
+#include "listener_tray_state.h"
 #include "listener_restore_path.h"
 #include "listener_arrival_dialog_win32.h"
 #include "control_http_result.h"
@@ -214,6 +217,7 @@ struct top_row {
 struct snapshot {
     long long uptime_seconds;
     long long total_requests;
+    char active_ca_sha256[ADBLOCK_CA_SHA_CAP];
     long long response_tcp_accepts; /* Unparsed TCP accepts on response listeners, this process only. */
     bool response_tcp_accepts_reported;
     long long total_connections;
@@ -300,9 +304,11 @@ static long long g_cert_days;
 static int  g_cert_trusted_flag;
 static int  g_cert_trust_state;
 static DWORD g_cert_checked_tick;
-static long long cert_days_left(const char *cert_path);
-static int  cert_trusted(const char *cert_path);
-static int  cert_trust_state(const char *cert_path);
+static char g_cert_active_sha[ADBLOCK_CA_SHA_CAP];
+static char g_cert_path[1024];
+static long long cert_days_left(X509 *cert);
+static int cert_trust_state(X509 *cert);
+static X509 *ca_find_local_cert(const char *sha, char *path, size_t cap);
 /* Polling + self-measurement state (definitions with initialisers live in the
  * GUI state block further down; these tentative declarations let the helpers
  * that appear above it compile). */
@@ -752,6 +758,11 @@ static void snapshot_fetch(int port, struct snapshot *sn) {
     if (http_get(port, "/internal-stats", buf, sizeof(buf)) != 0) return;
     if (!dashboard_stats_valid(mg_str(buf))) return;
     sn->uptime_seconds = json_num(buf, "uptime_seconds");
+    struct mg_str sha=mg_json_get_tok(mg_str(buf),"$.active_ca_sha256");
+    if (sha.len==ADBLOCK_CA_SHA_CAP+1 && sha.buf[0]=='"' && sha.buf[sha.len-1]=='"') {
+        memcpy(sn->active_ca_sha256,sha.buf+1,ADBLOCK_CA_SHA_CAP-1);
+        if (!ad_ca_sha_valid(sn->active_ca_sha256)) sn->active_ca_sha256[0]=0;
+    }
     sn->total_requests = json_num(buf, "total_requests");
     sn->response_tcp_accepts_reported = mg_json_get_tok(mg_str(buf), "$.response_tcp_accepts").len != 0;
     sn->response_tcp_accepts = json_num(buf, "response_tcp_accepts");
@@ -924,15 +935,39 @@ static void diag_write_file(HWND hwnd) {
     ShellExecuteW(NULL, L"open", out, NULL, NULL, SW_SHOWNORMAL);
 }
 
+/* Resolve a public certificate against the fingerprint reported by the
+   current server. Neither the presence of a "new" file nor a timestamp
+   proves which CA is in use. Trust operations keep the opened X509 object. */
+static X509 *ca_find_local_cert(const char *sha, char *path, size_t cap) {
+    if (path && cap) path[0]=0;
+    if (!ad_ca_sha_valid(sha)) return NULL;
+    const char *names[]={ADBLOCK_CA_PRIMARY_CERT,ADBLOCK_CA_PENDING_CERT};
+    char candidate[AD_CA_PATH_CAP];
+    for (size_t i=0;i<sizeof(names)/sizeof(names[0]);++i) {
+        if (!ad_ca_path(candidate,sizeof(candidate),g_res,names[i])) continue;
+        X509 *cert=ad_ca_read_cert(candidate);
+        if (ad_ca_matches(cert,sha)) {
+            if (path && cap) snprintf(path,cap,"%s",candidate);
+            return cert;
+        }
+        X509_free(cert);
+    }
+    return NULL;
+}
+
 static void cert_refresh(bool force) {
     DWORD now = GetTickCount();
-    if (!force && g_cert_checked_tick != 0 && now - g_cert_checked_tick < CERT_CACHE_MS)
-        return;
-    char cert_path[1024];
-    snprintf(cert_path, sizeof(cert_path), "%s/localhost-2410.crt", g_res);
-    g_cert_days = cert_days_left(cert_path);
-    g_cert_trust_state = cert_trust_state(cert_path);
-    g_cert_trusted_flag = g_cert_trust_state != 0;
+    const char *active=g_sn && g_sn->valid ? g_sn->active_ca_sha256 : "";
+    if (!ad_ca_sha_valid(active)) active="";
+    if (!force && strcmp(active,g_cert_active_sha)==0 && g_cert_checked_tick != 0 &&
+        now - g_cert_checked_tick < CERT_CACHE_MS) return;
+    snprintf(g_cert_active_sha,sizeof(g_cert_active_sha),"%s",active);
+    X509 *cert=ca_find_local_cert(active,g_cert_path,sizeof(g_cert_path));
+    /* -100003 = no verified active signer, not "old CA untrusted". */
+    g_cert_days=cert ? cert_days_left(cert) : -100003;
+    g_cert_trust_state=cert ? cert_trust_state(cert) : 0;
+    X509_free(cert);
+    g_cert_trusted_flag=g_cert_trust_state!=0;
     g_cert_checked_tick = now;
 }
 
@@ -1480,7 +1515,9 @@ static void policy_apply_modes(HWND hwnd, const int *modes, const wchar_t *what)
 }
 
 /* POST /control (cmd=reload_config | flush_stats | shutdown) */
-static bool control_post(int port, const char *cmd, wchar_t *status, size_t statusn) {
+static bool control_post_receipt(int port, const char *cmd, wchar_t *status, size_t statusn,
+                                 char *receipt, size_t receipt_cap) {
+    if (receipt && receipt_cap) receipt[0]=0;
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) {
         wchar_t w[16];
@@ -1520,13 +1557,17 @@ static bool control_post(int port, const char *cmd, wchar_t *status, size_t stat
         char token[64] = "";
         char token_path[1024];
         snprintf(token_path, sizeof(token_path), "%s/control_token.txt", g_res);
-        FILE *tf = fopen(token_path, "rb");
+        FILE *tf = ad_ca_fopen(token_path, "rb");
         if (tf != NULL) {
             size_t got = fread(token, 1, sizeof(token) - 1, tf);
             token[got] = 0;
             fclose(tf);
             char *nl = strpbrk(token, "\r\n");
             if (nl) *nl = 0;
+        }
+        if (receipt && (strlen(token)!=32 || strspn(token,"0123456789abcdef")!=32)) {
+            closesocket(s);
+            return false;
         }
         char req[768];
         int rl = snprintf(req, sizeof(req),
@@ -1540,12 +1581,22 @@ static bool control_post(int port, const char *cmd, wchar_t *status, size_t stat
         while (sent<rl && GetTickCount64()<deadline) { int n=send(s,req+sent,rl-sent,0); if (n<=0) break; sent+=n; }
         if (rl>0 && sent==rl) {
             char response[2048]={0}; size_t used=0;
-            while (used<sizeof(response)-1 && !strstr(response,"\r\n\r\n") && GetTickCount64()<deadline) {
+            while (used<sizeof(response)-1 && GetTickCount64()<deadline) {
+                struct mg_str complete;
+                if (receipt ? dashboard_response_body(response,used,&complete) :
+                              strstr(response,"\r\n\r\n")!=NULL) break;
                 int n=recv(s,response+used,(int)(sizeof(response)-1-used),0);
                 if (n<=0) break;
                 used+=(size_t)n; response[used]=0;
             }
             code=control_http_status(response);
+            if (receipt) {
+                struct mg_str complete;
+                if (code==200 && receipt_cap && dashboard_response_body(response,used,&complete) &&
+                    complete.len<receipt_cap) {
+                    memcpy(receipt,complete.buf,complete.len); receipt[complete.len]=0;
+                } else code=0; /* do not authorise trust from a partial receipt */
+            }
             const char *body=strstr(response,"\r\n\r\n");
             if (body) {
                 snprintf(detail,sizeof(detail),"%s",body+4);
@@ -1564,31 +1615,19 @@ static bool control_post(int port, const char *cmd, wchar_t *status, size_t stat
     win32_log_line("control: %s acknowledged HTTP %d",cmd,code);
     return code>=200 && code<300;
 }
+static bool control_post(int port, const char *cmd, wchar_t *status, size_t statusn) {
+    return control_post_receipt(port,cmd,status,statusn,NULL,0);
+}
 
 /* ── certificate helpers ────────────────────────────────────────── */
 
-static X509 *load_pem_cert(const char *cert_path) {
-    FILE *f = fopen(cert_path, "rb");
-    if (!f) return NULL;
-    X509 *x = PEM_read_X509(f, NULL, NULL, NULL);
-    fclose(f);
-    return x;
-}
-
-/* days left; -100001 = file missing, -100002 = unreadable/bad cert */
-static long long cert_days_left(const char *cert_path) {
-    FILE *f = fopen(cert_path, "rb");
-    if (!f) return -100001;
-    X509 *x = PEM_read_X509(f, NULL, NULL, NULL);
-    fclose(f);
-    if (!x) return -100002;
-    const ASN1_TIME *na = X509_get0_notAfter(x);
-    if (!na) { X509_free(x); return -100002; }
-    struct tm tm = {0};
-    if (ASN1_TIME_to_tm(na, &tm) != 1) { X509_free(x); return -100002; }
-    long long expiry = (long long)mktime(&tm);
-    X509_free(x);
-    return (expiry - (long long)time(NULL)) / 86400LL;
+/* Signed days, without treating UTC ASN1 time as local time. */
+static long long cert_days_left(X509 *cert) {
+    int days=0, seconds=0;
+    if (!cert || !ASN1_TIME_diff(&days,&seconds,NULL,X509_get0_notAfter(cert)))
+        return -100002;
+    if (days==0 && seconds<0) return -1;
+    return days;
 }
 
 /*
@@ -1651,27 +1690,21 @@ static int first_lan_ip(char *out, size_t n) {
     return best_score >= 0 ? 0 : -1;
 }
 
-/* DER of the PEM cert (malloc'd; caller frees). */
-static unsigned char *pem_to_der(const char *cert_path, size_t *derlen) {
-    X509 *x = load_pem_cert(cert_path);
+/* Convert the already fingerprint-checked certificate; never reopen a
+   filename between checking identity and changing the Windows trust store. */
+static unsigned char *cert_to_der(X509 *x, size_t *derlen) {
     if (!x) return NULL;
-    int n = i2d_X509(x, NULL);
-    if (n <= 0) { X509_free(x); return NULL; }
-    unsigned char *der = (unsigned char *)malloc((size_t)n);
-    if (!der) { X509_free(x); return NULL; }
-    unsigned char *p = der;
-    i2d_X509(x, &p);
-    *derlen = (size_t)n;
-    X509_free(x);
+    int n=i2d_X509(x,NULL);
+    if (n<=0) return NULL;
+    unsigned char *der=malloc((size_t)n), *cursor=der;
+    if (!der) return NULL;
+    if (i2d_X509(x,&cursor)!=n) {free(der); return NULL;}
+    *derlen=(size_t)n;
     return der;
 }
-
 static int same_cert(PCCERT_CONTEXT a, PCCERT_CONTEXT b) {
-    BYTE ha[64], hb[64];
-    DWORD la = sizeof(ha), lb = sizeof(hb);
-    if (!CertGetCertificateContextProperty(a, CERT_SHA1_HASH_PROP_ID, ha, &la)) return 0;
-    if (!CertGetCertificateContextProperty(b, CERT_SHA1_HASH_PROP_ID, hb, &lb)) return 0;
-    return la == lb && memcmp(ha, hb, la) == 0;
+    return a && b && a->cbCertEncoded==b->cbCertEncoded &&
+        memcmp(a->pbCertEncoded,b->pbCertEncoded,a->cbCertEncoded)==0;
 }
 
 /*
@@ -1686,9 +1719,9 @@ static int same_cert(PCCERT_CONTEXT a, PCCERT_CONTEXT b) {
 #define CERT_TRUST_USER   1
 #define CERT_TRUST_MACHINE 2
 
-static int cert_trust_state(const char *cert_path) {
+static int cert_trust_state(X509 *cert) {
     size_t derlen = 0;
-    unsigned char *der = pem_to_der(cert_path, &derlen);
+    unsigned char *der = cert_to_der(cert, &derlen);
     if (!der) return 0;
     PCERT_CONTEXT ours = (PCERT_CONTEXT)CertCreateCertificateContext(
         X509_ASN_ENCODING, der, (DWORD)derlen);
@@ -1705,6 +1738,7 @@ static int cert_trust_state(const char *cert_path) {
                 while ((ctx = CertEnumCertificatesInStore(h, ctx)) != NULL) {
                     if (same_cert((PCCERT_CONTEXT)ours, ctx)) {
                         state |= (tries == 0) ? CERT_TRUST_USER : CERT_TRUST_MACHINE;
+                        CertFreeCertificateContext(ctx);
                         break;
                     }
                 }
@@ -1716,10 +1750,6 @@ static int cert_trust_state(const char *cert_path) {
     }
     free(der);
     return state;
-}
-
-static int cert_trusted(const char *cert_path) {
-    return cert_trust_state(cert_path) != 0;
 }
 
 /* Short localised description of the trust state, for the status line. */
@@ -1734,9 +1764,9 @@ static void cert_trust_text(int state, wchar_t *out, size_t cap) {
         swprintf(out, cap, L"未信任");
 }
 
-static int cert_trust_set(const char *cert_path, int enable) {
+static int cert_trust_set(X509 *cert, int enable) {
     size_t derlen = 0;
-    unsigned char *der = pem_to_der(cert_path, &derlen);
+    unsigned char *der = cert_to_der(cert, &derlen);
     if (!der) return -1;
     int rc = -1;
     PCERT_CONTEXT ours = (PCERT_CONTEXT)CertCreateCertificateContext(
@@ -1767,8 +1797,8 @@ static int cert_trust_set(const char *cert_path, int enable) {
                     if (same_cert((PCCERT_CONTEXT)ours, ctx)) {
                         PCCERT_CONTEXT dup = CertDuplicateCertificateContext(ctx);
                         if (dup != NULL) {
+                            /* The deletion API consumes the duplicate even on failure. */
                             if (CertDeleteCertificateFromStore(dup)) ok = 1;
-                            else CertFreeCertificateContext(dup);
                         }
                     }
                 }
@@ -1791,15 +1821,62 @@ static int cert_trust_set(const char *cert_path, int enable) {
     free(der);
     /* Verify instead of trusting the return value: the store is re-read and the
        dashboard shows where the CA really is (or is not). */
-    if (enable && rc == 0 && cert_trust_state(cert_path) == 0) {
+    if (enable && rc == 0 && cert_trust_state(cert) == 0) {
         win32_log_line("cert: trust was written but the store does not report it");
         rc = -1;
     }
-    if (!enable && cert_trust_state(cert_path) != 0) {
+    if (!enable && cert_trust_state(cert) != 0) {
         win32_log_line("cert: the CA is still in a store after removal");
         rc = -1;
     }
     return rc;
+}
+
+/* An authenticated fresh control receipt is required before every trust
+   write. During staged rotation the user explicitly chooses active or next;
+   no automatic expansion to both signing anchors. */
+static X509 *ca_choose_trust_target(HWND hwnd,int enable,bool *cancelled) {
+    *cancelled=false;
+    wchar_t status[256];
+    char body[160],active[ADBLOCK_CA_SHA_CAP],pending[ADBLOCK_CA_SHA_CAP];
+    if (!control_post_receipt(mgmt_port(),"ca_status",status,256,body,sizeof(body)) ||
+        !ad_ca_parse_status(body,active,pending)) return NULL;
+    char old_sha[ADBLOCK_CA_SHA_CAP];
+    const char *wanted=active;
+    bool chose_old=false, modal=false;
+    if (pending[0] && strcmp(active,pending)!=0) {
+        modal=true;
+        int choice=MessageBoxW(hwnd,enable ?
+            L"目前服务仍使用旧 CA。是否信任新 CA（下次启动使用）？\n是：新 CA；否：当前运行 CA；取消：不操作。" :
+            L"新 CA 尚未启用。是否撤销新 CA 的信任？\n是：新 CA；否：当前运行 CA；取消：不操作。",
+            L"明确选择 CA 指纹",MB_YESNOCANCEL|MB_ICONQUESTION|MB_DEFBUTTON3);
+        if (choice==IDYES) wanted=pending;
+        else if (choice!=IDNO) {*cancelled=true;return NULL;}
+    } else if (!enable && pending[0] && strcmp(active,pending)==0) {
+        /* Allow explicit revocation of the retained old CA before its files
+           are retired. The active/new certificate is always receipt-bound. */
+        struct ad_ca_paths p;
+        if (ad_ca_paths_init(&p,g_res) && ad_ca_pair_sha(p.crt,p.key,old_sha) && strcmp(active,old_sha)!=0) {
+            modal=true;
+            int choice=MessageBoxW(hwnd,
+                L"新 CA 已在使用。是否撤销保留的旧 CA？\n是：旧 CA；否：当前运行 CA；取消：不操作。",
+                L"明确选择 CA 指纹",MB_YESNOCANCEL|MB_ICONQUESTION|MB_DEFBUTTON3);
+            if (choice==IDYES) {wanted=old_sha;chose_old=true;}
+            else if (choice!=IDNO) {*cancelled=true;return NULL;}
+        }
+    }
+    if (modal) {
+        char current[ADBLOCK_CA_SHA_CAP],next[ADBLOCK_CA_SHA_CAP];
+        if (!control_post_receipt(mgmt_port(),"ca_status",status,256,body,sizeof(body)) ||
+            !ad_ca_parse_status(body,current,next) || strcmp(active,current) || strcmp(pending,next)) return NULL;
+        if (chose_old) {
+            struct ad_ca_paths p;
+            char verified[ADBLOCK_CA_SHA_CAP];
+            if (!ad_ca_paths_init(&p,g_res) || !ad_ca_pair_sha(p.crt,p.key,verified) ||
+                strcmp(verified,old_sha)) return NULL;
+        }
+    }
+    return ca_find_local_cert(wanted,NULL,0);
 }
 
 /* ── autostart (HKCU Run) ───────────────────────────────────────── */
@@ -2295,7 +2372,7 @@ static void draw_listener_card(HDC hdc, int x, int y, int w, int h,
         for (int i = 0; i < total; i++)
             if (sn->listeners[i].bound) bound++;
     }
-    bool ok = live && sn->bind_ok != 0;
+    bool ok = live && sn->bind_ok != 0 && total > 0 && bound == total;
 
     HFONT tf = mfont(14, FW_SEMIBOLD);
     HFONT old = (HFONT)SelectObject(hdc, tf);
@@ -2304,7 +2381,9 @@ static void draw_listener_card(HDC hdc, int x, int y, int w, int h,
     TextOutW(hdc, S(x + 16), S(y + 12), L"监听状态", 4);
 
     wchar_t pill[160];
-    if (live)
+    if (live && !total)
+        swprintf(pill, 160, L"服务器已回应，但无监听回执");
+    else if (live)
         /* bound == total in the normal case, and printing "10/14" there made a
            healthy server look like it had four dead ports - so only show the
            fraction when something is actually wrong. */
@@ -2414,20 +2493,18 @@ static void draw_statusbar(HDC hdc) {
     DrawTextW(hdc, main, -1, &service_label,
               DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-    char cert_path[1024];
-    snprintf(cert_path, sizeof(cert_path), "%s/localhost-2410.crt", g_res);
     long long days = g_cert_days;   /* cached: see cert_refresh() */
     wchar_t cert[200];
     wchar_t trust[64];
     cert_trust_text(g_cert_trust_state, trust, 64);
     if (days > 0 && days < 200000)
         swprintf(cert, 200, L"CA 证书剩余 %lld 天 · %ls", days, trust);
-    else if (days == -100001)
-        swprintf(cert, 200, L"CA 证书文件缺失: %hs", cert_path);
+    else if (days == -100003)
+        swprintf(cert, 200, L"运行 CA 未确认（需匹配当前服务签名指纹）");
     else if (days == -100002)
-        swprintf(cert, 200, L"CA 证书解析失败: %hs", cert_path);
+        swprintf(cert, 200, L"运行 CA 证书解析失败");
     else
-        swprintf(cert, 200, L"CA 证书已过期 - 删除 %hs 后重启", cert_path);
+        swprintf(cert, 200, L"运行 CA 证书临近或已经过期，请手动轮换");
     SetTextColor(hdc, g_pal.muted);
     /* Long CA paths are common (especially under non-ASCII user profiles).
      * Clip rather than painting through the clock at the right edge. */
@@ -2718,6 +2795,34 @@ static bool g_listener_start_failed;
 
 static UINT g_taskbar_created = 0;   /* "TaskbarCreated" */
 static bool g_tray_ok = false;
+static enum listener_tray_state g_tray_state;
+
+static enum listener_tray_state tray_current_state(void) {
+    bool live = g_sn && g_sn->valid;
+    int total = live ? g_sn->listener_count : 0, bound = 0;
+    for (int i=0;i<total;i++) if (g_sn->listeners[i].bound) bound++;
+    return listener_tray_state(g_listener_start_failed,live,
+        g_sn && g_sn->bind_ok,total,bound);
+}
+
+static void tray_set_tip(enum listener_tray_state state) {
+    const wchar_t *message = state == LT_STOPPED
+        ? L"ADBlock 主要响应监听未启动 · 请检查地址和端口"
+        : state == LT_PARTIAL ? L"ADBlock 部分监听端口不可用 · 请检查设置"
+        : state == LT_READY ? L"ADBlock 监听已确认 · 双击打开总览"
+        : L"ADBlock 尚未确认监听状态 · 双击打开总览";
+    swprintf(g_nid.szTip,128,L"%ls",message);
+}
+
+static void tray_refresh_state(void) {
+    enum listener_tray_state state=tray_current_state();
+    if (!g_tray_ok || state==g_tray_state) return;
+    tray_set_tip(state);
+    g_nid.uFlags=NIF_TIP;
+    g_tray_ok=Shell_NotifyIconW(NIM_MODIFY,&g_nid)==TRUE;
+    g_nid.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;
+    if (g_tray_ok) g_tray_state=state;
+}
 
 static bool tray_add(HWND hwnd) {
     memset(&g_nid, 0, sizeof(g_nid));
@@ -2733,17 +2838,20 @@ static bool tray_add(HWND hwnd) {
                                      GetSystemMetrics(SM_CYSMICON), LR_SHARED);
         g_nid.hIcon = (ti != NULL) ? ti : LoadIconW(NULL, IDI_APPLICATION);
     }
-    char host[68]; listener_display_host(host);
-    if (g_listener_start_failed)
-        swprintf(g_nid.szTip,128,L"ADBlock 响应监听未启动 · 请检查设置中的地址和端口");
-    else swprintf(g_nid.szTip, 128, L"ADBlock 拦截服务器 - http://%hs:%d", host, g_http_port);
+    g_tray_state=tray_current_state();
+    tray_set_tip(g_tray_state);
     BOOL ok = Shell_NotifyIconW(NIM_ADD, &g_nid);
     g_tray_ok = (ok == TRUE);
     g_tray_initialized = g_tray_ok;
     if (g_tray_ok) {
         g_nid.uFlags |= NIF_INFO;
         wcscpy(g_nid.szInfoTitle, L"ADBlock 拦截服务器");
-        wcscpy(g_nid.szInfo, L"运行中 - 双击此图标可重新打开窗口。");
+        const wchar_t *message = g_tray_state == LT_STOPPED
+            ? L"主要响应监听未启动。双击打开窗口，检查地址和端口。"
+            : g_tray_state == LT_PARTIAL ? L"部分监听端口不可用。双击打开窗口查看。"
+            : g_tray_state == LT_READY ? L"监听已确认。双击此图标可重新打开窗口。"
+            : L"窗口已启动，正在确认监听状态。双击打开窗口查看。";
+        wcscpy(g_nid.szInfo,message);
         Shell_NotifyIconW(NIM_MODIFY, &g_nid);
         g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     }
@@ -3869,6 +3977,8 @@ static bool listener_validate(HWND hwnd, bool explicit_check) {
     const wchar_t *restore_hint=service_match ? L"由已授权恢复服务处理；需核对实际监听。"
         : restore_error==ERROR_SERVICE_DOES_NOT_EXIST ? L"未安装恢复服务，请手动创建该地址或改用本机回环。"
         : L"恢复服务配置或状态异常；不会自动提权。";
+    bool preserve_legacy=lp_keep_legacy_loopback(g_explicit_pair,g_legacy_bind_ip,
+        g_bind_all,ip,ip6,g_http_port,g_https_port,http,https);
     wchar_t report[800]=L""; bool valid=true;
     const char *targets[2]={ip,ip6};
     for (int i=0;i<2;i++) {
@@ -3880,7 +3990,15 @@ static bool listener_validate(HWND hwnd, bool explicit_check) {
         swprintf(report+used,800-used,L"IPv%d %hs：HTTP %ls / PID%lu；HTTPS %ls / PID%lu。%ls%ls",
             i ? 6 : 4,targets[i],listener_description(h),(unsigned long)hp,listener_description(s),(unsigned long)sp,
             missing ? restore_hint : L"",i ? L"" : L"\r\n");
-        valid &= missing || ((h==0 || h==6) && (s==0 || s==6));
+        /* Unchanged implicit-default legacy mode already treats IPv6 as
+         * optional unless managed-address restoration was requested. */
+        valid &= (i==1 && preserve_legacy && !automatic) || missing
+            || ((h==0 || h==6) && (s==0 || s==6));
+    }
+    if (preserve_legacy) {
+        size_t used=wcslen(report);
+        swprintf(report+used,800-used,L"\r\n保留原有本机 80/443 可选兼容监听。%ls",
+            automatic ? L"" : L"IPv6 沿用原有可选模式。");
     }
     SetDlgItemTextW(hwnd,IDC_LISTEN_STATUS,report);
     if (explicit_check) InvalidateRect(hwnd,NULL,FALSE);
@@ -4819,8 +4937,6 @@ static void draw_overview_page(HDC hdc) {
     SelectObject(hdc, coverage_old);
     DeleteObject(coverage_font);
 
-    char cert_path[1024];
-    snprintf(cert_path, sizeof(cert_path), "%s/localhost-2410.crt", g_res);
     long long days = g_cert_days;          /* cached (30 s TTL) */
     int trusted = g_cert_trusted_flag;
     wchar_t trust_txt[64];
@@ -4832,12 +4948,12 @@ static void draw_overview_page(HDC hdc) {
                  trusted ? L"证书：剩余 %lld 天 · %ls"
                          : L"证书：剩余 %lld 天 · %ls → 左侧\"设置\"→\"信任 CA\"",
                  days, trust_txt);
-    else if (days == -100001)
-        swprintf(txt, 256, L"证书文件缺失：%hs（首次运行时会自动生成）", cert_path);
+    else if (days == -100003)
+        swprintf(txt,256,L"运行 CA 未确认（等待当前服务指纹及匹配的本地证书）");
     else if (days == -100002)
-        swprintf(txt, 256, L"证书文件解析失败：%hs", cert_path);
+        swprintf(txt,256,L"运行 CA 证书解析失败");
     else
-        swprintf(txt, 256, L"证书已过期 - 请删除 %hs 后重启", cert_path);
+        swprintf(txt,256,L"运行 CA 临近或已经过期，请在设置中手动轮换");
     SetTextColor(hdc, days > 0 && days < 200000 ? C_GREEN_TXT : RGB(190, 70, 70));
     RECT cert_line = {S(210), S(464), S(1006), S(484)};
     DrawTextW(hdc, txt, -1, &cert_line, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -5073,7 +5189,10 @@ static LRESULT CALLBACK gui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         long long previous_cert_days = g_cert_days;
         int previous_cert_trust = g_cert_trust_state;
         int previous_cert_trusted = g_cert_trusted_flag;
+        char previous_sha[ADBLOCK_CA_SHA_CAP];
+        memcpy(previous_sha,g_cert_active_sha,sizeof(previous_sha));
         cert_refresh(false);
+        repaint=repaint || strcmp(previous_sha,g_cert_active_sha)!=0;
         repaint = repaint || previous_cert_days != g_cert_days ||
                   previous_cert_trust != g_cert_trust_state ||
                   previous_cert_trusted != g_cert_trusted_flag;
@@ -5121,6 +5240,7 @@ static LRESULT CALLBACK gui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             cert_refresh(false);
             log_controls_refresh(hwnd);
+            tray_refresh_state();
             if (g_ui_visible) InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;
@@ -5278,31 +5398,25 @@ static LRESULT CALLBACK gui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (HIWORD(wp) == BN_CLICKED) {
             int id = LOWORD(wp);
             if (id == IDM_TRUST || id == IDM_UNTRUST) {
-                char cert_path[1024];
-                snprintf(cert_path, sizeof(cert_path), "%s/localhost-2410.crt", g_res);
-                int rc = cert_trust_set(cert_path, id == IDM_TRUST);
-                wchar_t msg[512], state_txt[64];
-                cert_trust_text(cert_trust_state(cert_path), state_txt, 64);
-                if (rc == 0 && id == IDM_TRUST)
-                    swprintf(msg, 512,
-                             L"CA 证书%ls。\n\n"
-                             L"Chrome/Edge/系统组件会立即信任它；Firefox 用自己的信任库，需要在"
-                             L"Firefox 的“证书管理器 → 授权机构”里单独导入同一个 .crt 文件。\n\n"
-                             L"%ls",
-                             state_txt,
-                             (cert_trust_state(cert_path) & CERT_TRUST_MACHINE)
-                                 ? L"已同时写入“本机根”，其它账户与系统服务也信任它。"
-                                 : L"注意：目前只有“用户根”。以其它账户或系统服务身份运行的程序"
-                                   L"仍会报警——用管理员身份运行本程序再点一次“信任 CA”，"
-                                   L"即可同时写入“本机根”。");
-                else if (rc == 0)
-                    swprintf(msg, 512, L"CA 证书已移出信任根（%ls）。", state_txt);
-                else
-                    swprintf(msg, 512,
-                             L"证书操作失败（当前状态：%ls）。\n\n"
-                             L"若 CA 也存在于“本机根”，请以管理员身份运行后再移除；"
-                             L"详细错误已写入 webserver.log。",
-                             state_txt);
+                bool cancelled=false;
+                X509 *selected=ca_choose_trust_target(hwnd,id==IDM_TRUST,&cancelled);
+                if (!selected) {
+                    if (!cancelled) MessageBoxW(hwnd,
+                        L"未确认当前服务的 CA 指纹或本地证书不匹配；未修改任何信任设置。",
+                        L"证书",MB_OK|MB_ICONWARNING);
+                    return 0;
+                }
+                int rc=cert_trust_set(selected,id==IDM_TRUST);
+                wchar_t msg[512],state_txt[64];
+                int actual=cert_trust_state(selected);
+                cert_trust_text(actual,state_txt,64);
+                if (rc==0 && id==IDM_TRUST)
+                    swprintf(msg,512,L"所选 CA 证书%ls。\n其他设备或 Firefox 需独立导入同一张证书。\n%ls",
+                        state_txt,(actual & CERT_TRUST_MACHINE) ? L"已覆盖本机根。" : L"目前仅用户根；其他账户需单独授权。");
+                else if (rc==0)
+                    swprintf(msg,512,L"所选 CA 已移出信任根（%ls）。",state_txt);
+                else swprintf(msg,512,L"证书操作失败或未完全完成（%ls）。请检查当前权限及 webserver.log。",state_txt);
+                X509_free(selected);
                 cert_refresh(true);   /* trust state changed - drop the cache */
                 MessageBoxW(hwnd, msg, L"证书", MB_OK | MB_ICONINFORMATION);
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -5314,13 +5428,13 @@ static LRESULT CALLBACK gui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (id == IDC_CAROTATE) {
             wchar_t st[256];
             bool rotated=control_post(mgmt_port(), "rotate_ca", st, 256);
-            swprintf(g_status, 4096, rotated ? L"新 CA 已生成，旧 CA 保留 90 天；请在每台设备上信任新 CA。%ls" : L"未确认生成新 CA：%ls", st);
+            swprintf(g_status,4096,rotated ? L"新 CA 已生成，当前签名 CA 不变；请明确选择信任新 CA 后重启。旧文件至少保留90天。%ls" : L"未确认生成新 CA：%ls",st);
             cert_refresh(true);
             InvalidateRect(hwnd, NULL, FALSE);
         } else if (id == IDC_CADROP) {
             wchar_t st[256];
-            control_post(mgmt_port(), "drop_old_ca", st, 256);
-            swprintf(g_status, 4096, L"CA 轮换：%ls；成功后请信任当前 CA 并重启服务。", st);
+            bool retired=control_post(mgmt_port(),"drop_old_ca",st,256);
+            swprintf(g_status,4096,retired ? L"旧 CA 文件已退役，签名身份不变；系统信任库未自动修改：%ls" : L"未确认退役旧 CA：%ls",st);
             cert_refresh(true);
             InvalidateRect(hwnd, NULL, FALSE);
         } else if (id == IDC_RESTORE_STATUS) {
@@ -5463,10 +5577,16 @@ static LRESULT CALLBACK gui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 struct arrival_config config=g_active_arrival;
                 gui_show_arrival_dialog(hwnd,&config);
             } else if (id == IDM_TEST) {
-                wchar_t url[256];
-                if (*g_bind_ip) swprintf(url, 256, L"http://127.0.0.1:%d/internal-test", mgmt_port());
-                else swprintf(url, 256, L"https://localhost:%d/internal-test", g_https_port);
-                ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
+                char target[128]; wchar_t url[256];
+                if (lp_test_page_url(g_active_arrival.ip,g_active_arrival.ipv6,
+                        g_active_arrival.http,g_active_arrival.https,target)) {
+                    swprintf(url,256,L"%hs",target);
+                    INT_PTR opened=(INT_PTR)ShellExecuteW(NULL,L"open",url,NULL,NULL,SW_SHOWNORMAL);
+                    swprintf(g_status,4096,opened>32
+                        ? L"已请求浏览器打开当前响应监听的测试页；请查看页面，严格回执见联动诊断。"
+                        : L"无法打开浏览器测试页；请检查默认浏览器后重试。");
+                } else swprintf(g_status,4096,L"当前响应监听地址无效，未打开管理端口替代测试。");
+                InvalidateRect(hwnd,NULL,FALSE);
             } else if (id == IDM_AUTOSTART) {
                 HWND chk = GetDlgItem(hwnd, IDM_AUTOSTART);
                 bool on = SendMessageW(chk, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -5507,7 +5627,8 @@ static LRESULT CALLBACK gui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     memcpy(old_ip,g_bind_ip,sizeof(old_ip)); memcpy(old_ip6,g_bind_ipv6,sizeof(old_ip6));
                     snprintf(g_bind_ipv6,sizeof(g_bind_ipv6),"%s",ip6);
                     g_auto_create=SendDlgItemMessageW(hwnd,IDC_AUTO_CREATE,BM_GETCHECK,0,0)==BST_CHECKED;
-                    g_explicit_pair=true;
+                    g_explicit_pair=!lp_keep_legacy_loopback(old_pair,g_legacy_bind_ip,
+                        g_bind_all,ip,ip6,g_http_port,g_https_port,hp,sp);
                     snprintf(g_bind_ip, sizeof(g_bind_ip), "%s", ip);
                     if (!ini_save(hp, sp, bind)) {
                         memcpy(g_bind_ip, old_ip, sizeof(g_bind_ip));
@@ -5720,24 +5841,32 @@ static LRESULT CALLBACK gui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         struct subs_job *job = (struct subs_job *)lp;
         InterlockedExchange(&s_subs_running, 0);
         if (!job) return 0;
-        if (job->result.status == SUB_UPDATE_OK) {
+        bool published = job->result.status == SUB_UPDATE_OK;
+        bool reloaded = false;
+        if (published) {
             s_sub_written = (int)job->result.entries;
             s_sub_written_known = true;
             for (unsigned i = 0; i < job->count; i++)
                 swprintf(s_sub_status[i], 160, L"已保存 %llu 条域规则", (unsigned long long)job->result.source_entries[i]);
-            swprintf(g_status, 4096, L"已保存 %d 条域规则；跳过 %llu 条条件规则，已请求服务端重新加载（活动版本未确认）",
-                     s_sub_written, (unsigned long long)job->result.unsupported);
-            wchar_t status[160]; control_post(mgmt_port(), "reload_subscriptions", status, 160);
+            wchar_t status[160];
+            reloaded = control_post(mgmt_port(), "reload_subscriptions", status, 160);
         } else {
             for (unsigned i = 0; i < job->count; i++) swprintf(s_sub_status[i], 160, L"更新未提交；保留上一次完整规则");
-            swprintf(g_status, 4096, L"订阅更新未提交：%ls；保留上一次完整规则",
+        }
+        bool cached = subs_save_status() != 0;
+        struct subscription_result_text result = subscription_result(published, reloaded, cached);
+        if (published) {
+            swprintf(g_status, 4096, L"已保存 %d 条域规则；跳过 %llu 条条件规则；%ls%ls",
+                     s_sub_written, (unsigned long long)job->result.unsupported, result.activation, result.cache);
+        } else {
+            swprintf(g_status, 4096, L"订阅更新未提交：%ls；保留上一次完整规则%ls",
                      job->result.status == SUB_UPDATE_LOCKED ? L"另一个更新正在运行" :
                      job->result.status == SUB_UPDATE_DOWNLOAD_FAILED ? L"下载失败或超时" :
                      job->result.status == SUB_UPDATE_PARSE_FAILED ? L"规则格式或大小不符合要求" :
-                     job->result.status == SUB_UPDATE_PUBLISH_FAILED ? L"无法原子替换规则文件" : L"文件读写失败");
+                     job->result.status == SUB_UPDATE_PUBLISH_FAILED ? L"无法原子替换规则文件" : L"文件读写失败", result.cache);
         }
-        subs_feedback(hwnd, g_status, job->result.status != SUB_UPDATE_OK);
-        subs_save_status(); subs_refresh_list(hwnd); free(job);
+        subs_feedback(hwnd, g_status, result.warning);
+        subs_refresh_list(hwnd); free(job);
         InvalidateRect(hwnd, NULL, FALSE); return 0;
     }
     case WM_APP_TRAY:
