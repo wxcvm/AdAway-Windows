@@ -58,6 +58,7 @@
 #include "managed_listener_address_win32.h"
 #include "listener_restore_wait.h"
 #include "listener_tray_state.h"
+#include "listener_gui_policy.h"
 #include "listener_restore_path.h"
 #include "listener_arrival_dialog_win32.h"
 #include "control_http_result.h"

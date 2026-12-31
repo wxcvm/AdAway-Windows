@@ -161,6 +161,8 @@ jobs:
           ./managed_listener_address_test.exe
           gcc -std=c11 -Wall -Wextra -Werror -pedantic listener_pair_test.c -lws2_32 -o listener_pair_test.exe
           ./listener_pair_test.exe
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic listener_gui_policy_test.c -lws2_32 -o listener_gui_policy_test.exe
+          ./listener_gui_policy_test.exe
           gcc -std=c11 -Wall -Wextra -Werror -pedantic listener_startup_test.c -lws2_32 -liphlpapi -ladvapi32 -lshell32 -o listener_startup_test.exe
           ./listener_startup_test.exe
           if grep -E 'ShellExecute|CreateProcess|runas|ma_(add|remove)[[:space:]]*\(|ms_prepare' listener_startup_win32.h; then
