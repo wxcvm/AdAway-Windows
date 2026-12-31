@@ -53,6 +53,51 @@ int main(void) {
     assert(!update_mirror_endpoint(L"https://mirror.example?q=1", &mirror));
     assert(!update_mirror_endpoint(L"https://user@mirror.example/", &mirror));
 
+    const wchar_t *blocked_targets[]={
+        L"http://127.0.0.1",L"http://127.255.255.255",L"http://127.1",
+        L"http://0177.0.0.1",L"http://0x7f000001",L"http://0x7f.0x1",
+        L"http://2130706433",L"http://127.0.0.1.",L"http://0.0.0.0",
+        L"http://LOCALHOST.",L"http://foo.localhost",L"http://localhost.localdomain",
+        L"http://loopback",L"http://shortname",L"http://a.local",
+        L"http://169.254.1.1",L"http://[::]",L"http://[::1]",
+        L"http://[0:0:0:0:0:0:0:1]",L"http://[::ffff:127.0.0.1]",
+        L"http://[::ffff:7f00:1]",L"http://[::127.1.2.3]",L"http://[fe80::1]",
+        L"http://[::ffff:169.254.1.1]",L"http://[1::2::3]",
+        L"http://evil..example",L"http://-foo.example",L"http://foo-.example",
+        L"http://foo_example.example",L"http://example.123"
+    };
+    for (unsigned i=0;i<sizeof(blocked_targets)/sizeof(blocked_targets[0]);++i) {
+        assert(update_endpoint_parse(blocked_targets[i],&e));
+        assert(!update_explicit_target_allowed(&e));
+    }
+    const wchar_t *allowed_targets[]={
+        L"https://github.com",L"http://lists.example.invalid:1234",
+        L"https://A.Example.COM.",L"https://xn--bcher-kva.example",
+        L"http://192.0.2.3",L"http://10.0.0.2",
+        L"https://[2001:db8::1]",L"http://[2001:db8:0:0:0:0:0:1]",
+        L"http://[::ffff:192.0.2.3]"
+    };
+    for (unsigned i=0;i<sizeof(allowed_targets)/sizeof(allowed_targets[0]);++i) {
+        assert(update_endpoint_parse(allowed_targets[i],&e));
+        assert(update_explicit_target_allowed(&e));
+    }
+    assert(update_endpoint_parse(L"https://example.invalid:8443/dir/a?old=1",&e));
+    assert(update_redirect_endpoint(&e,L"next?x=2#frag",&mapped));
+    assert(mapped.secure && mapped.port==8443 && !wcscmp(mapped.path,L"/dir/next?x=2"));
+    assert(update_redirect_endpoint(&e,L"/new?x=2",&mapped) && !wcscmp(mapped.path,L"/new?x=2"));
+    assert(update_redirect_endpoint(&e,L"?new=3",&mapped) && !wcscmp(mapped.path,L"/dir/a?new=3"));
+    assert(update_redirect_endpoint(&e,L"//other.invalid/path",&mapped) &&
+           update_ieq(mapped.host,L"other.invalid") && mapped.secure && mapped.port==443);
+    assert(update_redirect_endpoint(&e,L"https://127.0.0.1:5000/",&mapped) &&
+           !update_explicit_target_allowed(&mapped));
+    assert(!update_redirect_endpoint(&e,L"http://other.invalid/",&mapped));
+    assert(!update_redirect_endpoint(&e,L"file:///other",&mapped));
+    assert(!update_redirect_endpoint(&e,L"//user:pass@other.invalid/",&mapped));
+    assert(!update_redirect_endpoint(&e,L"//other.invalid\\path",&mapped));
+    assert(update_endpoint_parse(L"http://[2001:db8::1]:8080/a",&e));
+    assert(update_redirect_endpoint(&e,L"/b",&mapped) && update_ieq(mapped.host,L"2001:db8::1") && mapped.port==8080);
+    assert(update_redirect_endpoint(&e,L"https://other.invalid/b",&mapped) && mapped.secure);
+
     wchar_t proxy[UPDATE_PROXY_CAP];
     assert(update_proxy_endpoint(L"127.0.0.1:7890", proxy) && !wcscmp(proxy,L"127.0.0.1:7890"));
     assert(update_proxy_endpoint(L"http://proxy.example:8080/", proxy) && !wcscmp(proxy,L"proxy.example:8080"));

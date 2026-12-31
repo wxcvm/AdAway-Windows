@@ -104,6 +104,188 @@ static inline bool update_endpoint_parse(const wchar_t *url,
     return true;
 }
 
+/* Strict decimal IPv4 spelling: do not allow abbreviated, octal, hex,
+   trailing-dot, or mixed legacy numeric forms which Windows can normalize. */
+static inline bool update_ipv4(const wchar_t *host, unsigned octets[4]) {
+    const wchar_t *p = host;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (*p < L'0' || *p > L'9') return false;
+        if (*p == L'0' && p[1] >= L'0' && p[1] <= L'9') return false;
+        unsigned n = 0;
+        do {
+            n = n * 10u + (unsigned)(*p++ - L'0');
+            if (n > 255u) return false;
+        } while (*p >= L'0' && *p <= L'9');
+        octets[i] = n;
+        if (i < 3 && *p++ != L'.') return false;
+    }
+    return !*p;
+}
+
+static inline int update_hex(wchar_t c) {
+    if (c >= L'0' && c <= L'9') return (int)(c - L'0');
+    c = update_ascii_lower(c);
+    return c >= L'a' && c <= L'f' ? (int)(c - L'a' + 10) : -1;
+}
+
+/* IPv6 literal parsing without DNS, including embedded IPv4. Expand a
+   single :: run; reject ambiguous or malformed spellings. */
+static inline bool update_ipv6(const wchar_t *host, uint16_t words[8]) {
+    const wchar_t *p = host;
+    unsigned count = 0;
+    int gap = -1;
+    if (*p == L':') {
+        if (p[1] != L':') return false;
+        gap = 0; p += 2;
+    }
+    while (*p) {
+        if (count >= 8) return false;
+        const wchar_t *begin = p;
+        unsigned value = 0, digits = 0;
+        int hex;
+        while ((hex = update_hex(*p)) >= 0) {
+            if (++digits > 4) return false;
+            value = (value << 4) | (unsigned)hex;
+            ++p;
+        }
+        if (*p == L'.') {
+            unsigned v4[4];
+            if (count > 6 || !update_ipv4(begin, v4)) return false;
+            words[count++] = (uint16_t)((v4[0] << 8) | v4[1]);
+            words[count++] = (uint16_t)((v4[2] << 8) | v4[3]);
+            p += wcslen(p);
+            break;
+        }
+        if (!digits) return false;
+        words[count++] = (uint16_t)value;
+        if (!*p) break;
+        if (*p++ != L':' || !*p) return false;
+        if (*p == L':') {
+            if (gap >= 0) return false;
+            gap = (int)count; ++p;
+        }
+    }
+    if (gap < 0) return count == 8;
+    if (count >= 8) return false;
+    unsigned zeros = 8u - count;
+    for (unsigned i = count; i > (unsigned)gap; --i)
+        words[i + zeros - 1] = words[i - 1];
+    for (unsigned i = (unsigned)gap; i < (unsigned)gap + zeros; ++i)
+        words[i] = 0;
+    return true;
+}
+
+static inline bool update_ipv4_proxy_target(const unsigned octets[4]) {
+    return octets[0] != 0 && octets[0] != 127 &&
+           !(octets[0] == 169 && octets[1] == 254);
+}
+
+static inline bool update_suffix(const wchar_t *host, const wchar_t *suffix) {
+    size_t n = wcslen(host), m = wcslen(suffix);
+    return n >= m && update_ieq(host + n - m, suffix);
+}
+
+/* Windows' native WinHTTP can silently bypass an explicit named proxy for
+   localhost/loopback (demonstrated with a live origin and zero proxy hits).
+   Do not attempt requests for such targets while a proxy is mandatory.
+   This is lexical: do not resolve subscription hostnames locally. Allow
+   unambiguous non-loopback IPs and DNS names; reject short/ambiguous names
+   and local/link-local aliases rather than assuming they honor the proxy. */
+static inline bool update_explicit_target_allowed(const struct update_endpoint *e) {
+    unsigned v4[4];
+    if (update_ipv4(e->host, v4)) return update_ipv4_proxy_target(v4);
+    if (wcschr(e->host, L':')) {
+        uint16_t w[8] = {0};
+        if (!update_ipv6(e->host, w)) return false;
+        if ((w[0] & 0xffc0u) == 0xfe80u) return false; /* link-local */
+        bool first_five_zero = !(w[0] | w[1] | w[2] | w[3] | w[4]);
+        if (first_five_zero && (w[5] == 0 || w[5] == 0xffff)) {
+            unsigned mapped[4] = {w[6] >> 8, w[6] & 255u,
+                                  w[7] >> 8, w[7] & 255u};
+            return update_ipv4_proxy_target(mapped); /* ::, ::1, mapped */
+        }
+        return true;
+    }
+    wchar_t host[UPDATE_HOST_CAP];
+    wcscpy(host, e->host);
+    size_t n = wcslen(host);
+    if (n && host[n - 1] == L'.') host[--n] = 0;
+    /* Trailing-dot numeric forms must not become valid dotted IPv4. */
+    if (update_ipv4(host, v4)) return false;
+    if (!wcschr(host, L'.') || update_prefix(host,L"localhost.") ||
+        update_prefix(host,L"loopback.") || update_suffix(host,L".localhost") ||
+        update_suffix(host,L".local") || update_suffix(host,L".localdomain")) return false;
+    const wchar_t *last = wcsrchr(host, L'.') + 1;
+    /* Numeric last label is an IPv4 ambiguity (e.g. 127.1, 0177.0.0.1,
+       0x7f.0x1), not a DNS hostname accepted by this strict route. */
+    bool numeric = *last != 0;
+    const wchar_t *q = last;
+    bool hex = update_prefix(last, L"0x");
+    if (hex) q += 2;
+    for (; *q; ++q)
+        if (hex ? update_hex(*q) < 0 : (*q < L'0' || *q > L'9')) numeric = false;
+    if (numeric) return false;
+    /* ASCII DNS labels only: Unicode lookalikes and alternative separators
+       cannot be normalized by WinHTTP into a local or numeric hostname. */
+    unsigned label = 0;
+    for (const wchar_t *p = host; *p; ++p) {
+        wchar_t c = update_ascii_lower(*p);
+        if (c == L'.') {
+            if (!label || p[-1] == L'-') return false;
+            label = 0; continue;
+        }
+        if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') ||
+              (c == L'-' && label))) return false;
+        if (++label > 63) return false;
+    }
+    return label && host[n - 1] != L'-';
+}
+
+/* Resolve Location against the actual request endpoint without asking
+   WinHTTP to perform an automatic redirect that might bypass the proxy.
+   Relative paths use the same authority; WinHTTP handles path escaping as
+   for the initial request. Omit fragments before any request. */
+static inline bool update_redirect_endpoint(const struct update_endpoint *base,
+                                            const wchar_t *location,
+                                            struct update_endpoint *out) {
+    if (!location || !*location) return false;
+    if (update_prefix(location, L"http://") || update_prefix(location, L"https://"))
+        return update_endpoint_parse(location, out) && (!base->secure || out->secure);
+    wchar_t url[UPDATE_HOST_CAP + UPDATE_PATH_CAP + 32];
+    const size_t cap = sizeof(url) / sizeof(url[0]);
+    const wchar_t *scheme = base->secure ? L"https" : L"http";
+    int written;
+    if (update_prefix(location,L"//")) {
+        written = swprintf(url, cap, L"%ls:%ls", scheme, location);
+    } else {
+        /* Reject non-HTTP schemes and protocol ambiguity. Colons in query
+           and absolute path are legal, but a relative first segment may
+           not contain a colon. */
+        if (*location != L'/' && *location != L'?' && *location != L'#') {
+            for (const wchar_t *p = location; *p && *p != L'/' && *p != L'?' && *p != L'#'; ++p)
+                if (*p == L':') return false;
+        }
+        written = swprintf(url, cap, wcschr(base->host,L':') ?
+                           L"%ls://[%ls]:%u" : L"%ls://%ls:%u",
+                           scheme, base->host, base->port);
+        if (written < 0 || (size_t)written >= cap) return false;
+        size_t offset = (size_t)written;
+        size_t path = 0;
+        if (*location != L'/') {
+            path = wcscspn(base->path, L"?");
+            if (*location == L'#') path = wcslen(base->path);
+            else if (*location != L'?') {
+                while (path && base->path[path - 1] != L'/') --path;
+            }
+        }
+        if (offset + path + wcslen(location) >= cap) return false;
+        wmemcpy(url + offset, base->path, path);
+        wcscpy(url + offset + path, location);
+    }
+    return written >= 0 && (size_t)written < cap && update_endpoint_parse(url,out) &&
+           (!base->secure || out->secure);
+}
+
 static inline bool update_official_endpoint(const struct update_endpoint *e) {
     return e->secure && e->port == 443 &&
         (update_ieq(e->host, L"github.com") || update_ieq(e->host, L"api.github.com") ||

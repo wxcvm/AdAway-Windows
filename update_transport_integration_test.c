@@ -16,6 +16,8 @@ static HINTERNET fake_connect = (HINTERNET)(uintptr_t)2;
 static HINTERNET fake_request = (HINTERNET)(uintptr_t)3;
 static unsigned opens, sends, named_opens, timeouts, redirects, proxy_options;
 static bool fail_open, fail_policy, fail_proxy, delay_response;
+static const wchar_t *redirect_location;
+static bool redirect_repeat;
 static unsigned long long tick;
 static DWORD reply_code;
 static size_t offset;
@@ -30,6 +32,7 @@ static void reset_fixture(void) {
     fail_open = fail_policy = fail_proxy = delay_response = false;
     tick = 100;
     reply_code = 200;
+    redirect_location = NULL; redirect_repeat=false;
     offset = 0;
     response = "sample";
     final_url = L"https://github.com/fixture";
@@ -43,7 +46,7 @@ static HINTERNET fixture_open(LPCWSTR ua, DWORD access, LPCWSTR proxy,
     ++opens;
     if (access == WINHTTP_ACCESS_TYPE_NAMED_PROXY) {
         ++named_opens;
-        assert(proxy && wcslen(proxy) < 320 && bypass && !wcscmp(bypass,L"<-loopback>"));
+        assert(proxy && wcslen(proxy) < 320 && bypass == WINHTTP_NO_PROXY_BYPASS);
         wcscpy(proxy_setting, proxy);
     }
     return fail_open ? NULL : fake_session;
@@ -70,13 +73,13 @@ static BOOL fixture_option(HINTERNET h, DWORD option, LPVOID value, DWORD size) 
         const WINHTTP_PROXY_INFO *policy=value;
         assert(policy->dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY);
         assert(policy->lpszProxy && !wcscmp(policy->lpszProxy,proxy_setting));
-        assert(policy->lpszProxyBypass && !wcscmp(policy->lpszProxyBypass,L"<-loopback>"));
+        assert(policy->lpszProxyBypass == WINHTTP_NO_PROXY_BYPASS);
         ++proxy_options;
         return !fail_proxy;
     }
     assert(option == WINHTTP_OPTION_REDIRECT_POLICY);
     assert(size == sizeof(DWORD));
-    assert(*(DWORD *)value == WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP);
+    assert(*(DWORD *)value == (named_opens ? WINHTTP_OPTION_REDIRECT_POLICY_NEVER : WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP));
     ++redirects; return !fail_policy;
 }
 static BOOL fixture_send(HINTERNET h, LPCWSTR headers, DWORD length, LPVOID data,
@@ -99,8 +102,13 @@ static BOOL fixture_headers(HINTERNET h, DWORD query, LPCWSTR name, LPVOID out,
                             LPDWORD size, LPDWORD index) {
     (void)name; (void)index;
     assert(h == fake_request && *size >= sizeof(DWORD));
+    if (query == WINHTTP_QUERY_LOCATION && redirect_location && (sends == 1 || redirect_repeat)) {
+        size_t bytes=(wcslen(redirect_location)+1)*sizeof(wchar_t);
+        if (bytes > *size) return FALSE;
+        memcpy(out,redirect_location,bytes); *size=(DWORD)bytes; return TRUE;
+    }
     if (query == (WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER))
-        *(DWORD *)out = reply_code;
+        *(DWORD *)out = redirect_location && (sends == 1 || redirect_repeat) ? 302 : reply_code;
     else if (query == (WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER))
         *(DWORD *)out = (DWORD)strlen(response);
     else return FALSE;
@@ -148,10 +156,10 @@ int main(void) {
     assert(WritePrivateProfileStringW(L"settings",L"mirror",L"https://mirror.example:8443/",ini));
 
     reset_fixture();
-    assert(adblock_http_download_bounded(L"http://127.0.0.1:34567?q=1#x",file,1024,5000));
+    assert(adblock_http_download_bounded(L"http://lists.example.invalid:34567?q=1#x",file,1024,5000));
     assert(opens==1 && sends==1 && named_opens==1);
     assert(!wcscmp(proxy_setting,L"127.0.0.1:17890"));
-    assert(!wcscmp(contacted_host,L"127.0.0.1") && contacted_port==34567);
+    assert(!wcscmp(contacted_host,L"lists.example.invalid") && contacted_port==34567);
     assert(!wcscmp(contacted_path,L"/?q=1") && !(contacted_flags & WINHTTP_FLAG_SECURE));
     assert(redirects==1 && timeouts>=4 && proxy_options==1);
     FILE *fp=_wfopen(file,L"rb"); char body[16]={0}; assert(fp);
@@ -159,10 +167,42 @@ int main(void) {
     assert(!strcmp(body,response));
 
     reset_fixture();
-    assert(adblock_http_download_bounded(L"https://[::1]:8443/file",file,1024,5000));
-    assert(!wcscmp(contacted_host,L"::1") && contacted_port==8443 &&
+    assert(adblock_http_download_bounded(L"https://[2001:db8::1]:8443/file",file,1024,5000));
+    assert(!wcscmp(contacted_host,L"2001:db8::1") && contacted_port==8443 &&
            (contacted_flags & WINHTTP_FLAG_SECURE));
     assert(!wcscmp(contacted_path,L"/file"));
+
+    /* Explicit proxy local/ambiguous destinations must never open a
+       WinHTTP session or request at all. The named proxy stays loopback. */
+    const wchar_t *blocked[] = {L"http://127.0.0.1:34567/", L"http://localhost./",
+        L"http://127.1/", L"http://0x7f000001/", L"http://[::1]/",
+        L"http://[::ffff:127.0.0.1]/", L"http://[fe80::1]/"};
+    for (unsigned i=0;i<sizeof(blocked)/sizeof(blocked[0]);++i) {
+        reset_fixture();
+        assert(!adblock_http_download_bounded(blocked[i],file,1024,1000));
+        assert(opens==0 && sends==0);
+    }
+    reset_fixture();
+    redirect_location=L"http://127.0.0.1:34567/private";
+    assert(!adblock_http_download_bounded(L"http://lists.example.invalid/start",file,1024,5000));
+    assert(sends==1 && opens==1 && proxy_options==1);
+
+    reset_fixture();
+    redirect_location=L"/next?x=2";
+    assert(adblock_http_download_bounded(L"https://lists.example.invalid/start",file,1024,5000));
+    assert(sends==2 && opens==1 && proxy_options==2);
+    assert(!wcscmp(contacted_path,L"/next?x=2") && (contacted_flags & WINHTTP_FLAG_SECURE));
+
+    reset_fixture();
+    redirect_location=L"http://lists.example.invalid/plain";
+    assert(!adblock_http_download_bounded(L"https://lists.example.invalid/start",file,1024,5000));
+    assert(sends==1 && opens==1);
+
+    reset_fixture();
+    redirect_location=L"/repeat";
+    redirect_repeat=true;
+    assert(!adblock_http_download_bounded(L"https://lists.example.invalid/start",file,1024,5000));
+    assert(sends==11 && opens==1 && proxy_options==11);
 
     reset_fixture();
     size_t len=0; DWORD status=0;
@@ -173,6 +213,15 @@ int main(void) {
     assert(!wcscmp(contacted_path,L"/manifest"));
     assert(contacted_flags & WINHTTP_FLAG_SECURE);
 
+    reset_fixture();
+    redirect_location=L"https://release-assets.githubusercontent.com/fixture";
+    final_url=redirect_location;
+    json=http_get(L"github.com",L"/manifest",&len,&status);
+    assert(json && sends==2 && proxy_options==2); free(json);
+    reset_fixture();
+    redirect_location=L"https://untrusted.example/fixture";
+    assert(!http_get(L"github.com",L"/manifest",&len,&status));
+    assert(sends==1 && opens==1);
     reset_fixture();
     final_url=L"https://release-assets.githubusercontent.com/fixture";
     json=http_get(L"github.com",L"/manifest",&len,&status);
@@ -202,7 +251,7 @@ int main(void) {
 
     reset_fixture();
     fail_proxy=true;
-    assert(!adblock_http_download_bounded(L"http://127.0.0.1:34567/",file,1024,1500));
+    assert(!adblock_http_download_bounded(L"http://lists.example.invalid:34567/",file,1024,1500));
     assert(opens>0 && opens==named_opens && sends==0 && proxy_options==opens);
     reset_fixture();
     fail_proxy=true;
@@ -211,18 +260,26 @@ int main(void) {
 
     reset_fixture();
     fail_open=true;
-    assert(!adblock_http_download_bounded(L"http://127.0.0.1:34567/",file,1024,5000));
+    assert(!adblock_http_download_bounded(L"http://lists.example.invalid:34567/",file,1024,5000));
     assert(opens>0 && opens==named_opens && sends==0);
 
     reset_fixture();
     delay_response=true;
-    assert(!adblock_http_download_bounded(L"http://127.0.0.1:34567/",file,1024,1000));
+    assert(!adblock_http_download_bounded(L"http://lists.example.invalid:34567/",file,1024,1000));
     assert(sends==1 && opens==1);
 
     reset_fixture();
     assert(WritePrivateProfileStringW(L"settings",L"proxy",L"socks5://bad.example:1080",ini));
-    assert(!adblock_http_download_bounded(L"http://127.0.0.1:34567/",file,1024,1000));
+    assert(!adblock_http_download_bounded(L"http://lists.example.invalid:34567/",file,1024,1000));
     assert(opens==0 && sends==0);
+    /* Without an explicit proxy, the deliberately configured local
+       subscription still uses the existing direct route. Process only. */
+    reset_fixture();
+    assert(WritePrivateProfileStringW(L"settings",L"proxy",L"",ini));
+    assert(_wputenv(L"HTTP_PROXY=")==0 && _wputenv(L"HTTPS_PROXY=")==0);
+    assert(adblock_http_download_bounded(L"http://127.0.0.1:34567/",file,1024,1000));
+    assert(opens==1 && named_opens==0 && sends==1 && proxy_options==0);
+    assert(!wcscmp(contacted_host,L"127.0.0.1"));
     assert(DeleteFileW(file));
     assert(DeleteFileW(ini));
     puts("PASS: actual WinHTTP downloader/metadata call paths with isolated endpoint, proxy, redirect, mirror and deadline fixtures");

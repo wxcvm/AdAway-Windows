@@ -22,6 +22,7 @@ struct loop_fixture {
     SOCKET listener;
     char request[2048];
     DWORD reply;
+    const char *response;
 };
 static DWORD WINAPI serve_once(LPVOID opaque) {
     struct loop_fixture *f=opaque;
@@ -39,7 +40,7 @@ static DWORD WINAPI serve_once(LPVOID opaque) {
         n+=(size_t)got; f->request[n]=0;
     }
     const char reply[]="HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfixture";
-    const char *data=reply;
+    const char *data=f->response ? f->response : reply;
     unsigned left=(unsigned)strlen(data);
     while (left) {
         int sent=send(client,data,(int)left,0);
@@ -99,14 +100,26 @@ int main(void) {
     assert(guard.stop);
     HANDLE origin_thread=CreateThread(NULL,0,watch_origin,&guard,0,NULL);
     assert(origin_thread);
-    wchar_t ini[MAX_PATH], tmp[MAX_PATH], file[MAX_PATH], proxy[64], url[128];
+    wchar_t ini[MAX_PATH], tmp[MAX_PATH], file[MAX_PATH], proxy[64], url[128], local_url[128];
     assert(ini_path(ini,MAX_PATH));
     assert(GetFileAttributesW(ini)==INVALID_FILE_ATTRIBUTES);
     assert(GetTempPathW(MAX_PATH,tmp) && GetTempFileNameW(tmp,L"adb",0,file));
     assert(swprintf(proxy,64,L"127.0.0.1:%u",proxy_port)>0);
-    assert(swprintf(url,128,L"http://127.0.0.1:%u?route=fixture",origin_port)>0);
+    /* The positive origin name cannot resolve to a real external host.
+       The explicit HTTP proxy receives the absolute URI and responds itself.
+       A separate live local origin remains available to detect any bypass. */
+    assert(swprintf(url,128,L"http://lists.example.invalid:%u?route=fixture",origin_port)>0);
+    assert(swprintf(local_url,128,L"http://127.0.0.1:%u?route=fixture",origin_port)>0);
     assert(WritePrivateProfileStringW(L"settings",L"proxy",proxy,ini));
     assert(WritePrivateProfileStringW(L"settings",L"mirror",L"https://unused.invalid",ini));
+    /* Before even the proxy fixture begins serving, local targets must
+       fail closed. Both proxy and origin sockets are live: neither should
+       receive a connection. */
+    assert(!adblock_http_download_bounded(local_url,file,1024,1500));
+    fd_set pending; FD_ZERO(&pending); FD_SET(f.listener,&pending);
+    struct timeval now={0,0};
+    assert(select(0,&pending,NULL,NULL,&now)==0);
+    assert(InterlockedCompareExchange(&guard.direct_hits,0,0)==0);
     HANDLE thread=CreateThread(NULL,0,serve_once,&f,0,NULL); assert(thread);
     int ok=adblock_http_download_bounded(url,file,1024,8000);
     assert(WaitForSingleObject(thread,12000)==WAIT_OBJECT_0);
@@ -117,11 +130,30 @@ int main(void) {
             ok,(unsigned long)exit_code,(unsigned long)f.reply,(long)direct,strlen(f.request));
     assert(ok && exit_code==0 && f.reply && direct==0);
     char expected[128];
-    assert(snprintf(expected,sizeof(expected),"GET http://127.0.0.1:%u/?route=fixture HTTP/",origin_port)>0);
+    assert(snprintf(expected,sizeof(expected),"GET http://lists.example.invalid:%u/?route=fixture HTTP/",origin_port)>0);
     assert(strstr(f.request,expected) == f.request);
     FILE *fp=_wfopen(file,L"rb"); char bytes[16]={0}; assert(fp);
     assert(fread(bytes,1,sizeof(bytes),fp)==7); fclose(fp);
     assert(!strcmp(bytes,"fixture"));
+    /* A real proxy response attempts to redirect to the live guarded
+       origin. The production redirect policy must reject it before following
+       the Location, while preserving the successful original proxy hop. */
+    struct loop_fixture redirect={0}; redirect.listener=loop_listener(&proxy_port);
+    char redirect_response[256];
+    assert(snprintf(redirect_response,sizeof(redirect_response),
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:%u/private\r\n"
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n",origin_port)>0);
+    redirect.response=redirect_response;
+    assert(swprintf(proxy,64,L"127.0.0.1:%u",proxy_port)>0);
+    assert(WritePrivateProfileStringW(L"settings",L"proxy",proxy,ini));
+    thread=CreateThread(NULL,0,serve_once,&redirect,0,NULL); assert(thread);
+    assert(!adblock_http_download_bounded(url,file,1024,5000));
+    assert(WaitForSingleObject(thread,12000)==WAIT_OBJECT_0);
+    assert(GetExitCodeThread(thread,&exit_code) && exit_code==0 && redirect.reply);
+    CloseHandle(thread); closesocket(redirect.listener);
+    assert(strstr(redirect.request,expected)==redirect.request);
+    assert(InterlockedCompareExchange(&guard.direct_hits,0,0)==0);
+
     /* Keep the configured proxy port occupied by a non-listening socket to
      * prevent a different process from taking it during the fail-closed test. */
     SOCKET stopped=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
@@ -143,8 +175,10 @@ int main(void) {
         assert(swprintf(proxy,64,L"127.0.0.1:%u",(unsigned)ntohs(unavailable.sin_port))>0);
         assert(WritePrivateProfileStringW(L"settings",L"proxy",proxy,ini));
     }
-    /* A dead named route must not fall back to the live origin. */
+    /* A dead named route must neither reach the nonexistent positive
+       destination directly nor contact the live local guarded origin. */
     assert(!adblock_http_download_bounded(url,file,1024,1500));
+    assert(!adblock_http_download_bounded(local_url,file,1024,1500));
     assert(SetEvent(guard.stop));
     assert(WaitForSingleObject(origin_thread,5000)==WAIT_OBJECT_0);
     DWORD guard_code=0; assert(GetExitCodeThread(origin_thread,&guard_code));
@@ -154,6 +188,6 @@ int main(void) {
     CloseHandle(origin_thread); CloseHandle(guard.stop);
     closesocket(guard.listener); closesocket(stopped); WSACleanup();
     assert(DeleteFileW(ini) && DeleteFileW(file));
-    puts("PASS: actual WinHTTP explicit loopback proxy, subscription HTTP scheme/authority/port/path, mirror isolation, complete output and stopped-proxy fail-closed origin guard");
+    puts("PASS: actual WinHTTP explicit proxy to reserved origin, subscription URL preservation, mirror isolation, complete output, local-target and redirect-to-local rejection, stopped-proxy fail-closed origin guard");
     return 0;
 }
